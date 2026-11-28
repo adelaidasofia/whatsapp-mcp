@@ -80,7 +80,36 @@ func nextNudgeDelay(nudges int) time.Duration {
 
 // RunDisconnectionWatchdog blocks until ctx ends. main runs it in a goroutine.
 func (b *Bridge) RunDisconnectionWatchdog(ctx context.Context) {
-	ticker := time.NewTicker(watchdogTick)
+	watchLink(ctx, watchdogTick, watchdogGrace, nextNudgeDelay, watchedLink{
+		downFor: b.DisconnectedFor,
+		paired:  b.HasDeviceIdentity,
+		reconnect: func(ctx context.Context) error {
+			_, err := b.Reconnect(ctx)
+			return err
+		},
+		connected: func() bool {
+			connected, _, _, _ := b.Status()
+			return connected
+		},
+	})
+}
+
+// watchedLink is what the watchdog reads and does, as functions, so a test can
+// stand in for WhatsApp: a link whose first reconnect fails and a later one
+// succeeds is the failure in tickets#3163, and the loop is only proven by
+// running it against exactly that.
+type watchedLink struct {
+	downFor   func() time.Duration
+	paired    func() bool
+	reconnect func(context.Context) error
+	connected func() bool
+}
+
+// watchLink is the watchdog loop. tick, grace and delay are parameters only so
+// a test can run the real loop in milliseconds; production passes the
+// constants above and nextNudgeDelay.
+func watchLink(ctx context.Context, tick, grace time.Duration, delay func(int) time.Duration, link watchedLink) {
+	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 
 	var (
@@ -95,7 +124,7 @@ func (b *Bridge) RunDisconnectionWatchdog(ctx context.Context) {
 		case <-ticker.C:
 		}
 
-		down := b.DisconnectedFor()
+		down := link.downFor()
 		if down == 0 {
 			// Connected, or never connected in the first place. Reset so the
 			// next outage starts from the fast end of the schedule rather than
@@ -103,10 +132,9 @@ func (b *Bridge) RunDisconnectionWatchdog(ctx context.Context) {
 			nudges, lastNudge = 0, time.Time{}
 			continue
 		}
-		if down < watchdogGrace {
+		if down < grace {
 			continue
 		}
-
 		// Only nudge a bridge that HAS a device identity. Without one the right
 		// path is pairing (loginLoop), not reconnection, and calling Connect here
 		// would fight it for the socket.
@@ -119,11 +147,11 @@ func (b *Bridge) RunDisconnectionWatchdog(ctx context.Context) {
 		// the first connect failed, and the watchdog then skipped the bridge for
 		// the next 50 minutes because a flag that only a successful connection
 		// can set had never been set.
-		if !b.HasDeviceIdentity() {
+		if !link.paired() {
 			continue
 		}
 
-		if !lastNudge.IsZero() && time.Since(lastNudge) < nextNudgeDelay(nudges) {
+		if !lastNudge.IsZero() && time.Since(lastNudge) < delay(nudges) {
 			continue
 		}
 
@@ -134,14 +162,14 @@ func (b *Bridge) RunDisconnectionWatchdog(ctx context.Context) {
 
 		// Reconnect, not Connect: it is idempotent, it re-checks IsConnected
 		// first, and it takes the paired branch for a device that still exists.
-		if _, err := b.Reconnect(ctx); err != nil {
+		if err := link.reconnect(ctx); err != nil {
 			// The whole point. whatsmeow logs the underlying refusal (405 client
 			// outdated, TLS timeout, DNS failure) as a side effect of this call,
 			// which is how a silent outage becomes a diagnosable one.
 			log.Printf("WATCHDOG: reconnect attempt %d failed: %v", nudges, err)
 			continue
 		}
-		if connected, _, _, _ := b.Status(); connected {
+		if link.connected() {
 			log.Printf("WATCHDOG: reconnected after %s and %d attempt(s)",
 				down.Round(time.Second), nudges)
 		}
