@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Fixed
 
 - **The bridge connects to WhatsApp again.** WhatsApp refused the old client version (405 Client outdated), so the bridge stayed offline. `whatsmeow` is updated to the 2026-12-08 pin (103 upstream commits). The upstream diff was read: no new network hosts, no process execution; one additive database column (`whatsmeow_chat_settings.wasa_root_secret_id`). The session database is migrated forward, so an older bridge binary will not open it afterwards.
