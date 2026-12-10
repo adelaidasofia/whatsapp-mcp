@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -538,7 +539,13 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 //     the CONTACT chose; full_name is what the USER chose, and it is the name
 //     they will recognise. Preferring it means the preview says "Mi Amor" where
 //     the user thinks "Mi Amor".
+//
+// A group is not a contact, so it is resolved from its chat row instead: see
+// resolveGroupRecipient.
 func (s *Server) resolveRecipient(ctx context.Context, jid string) (string, bool) {
+	if chatTypeFromJIDString(jid) == "group" {
+		return s.resolveGroupRecipient(ctx, jid)
+	}
 	var fullName, pushName, verifiedName, phone sql.NullString
 	err := s.db.QueryRowContext(ctx, `
 		SELECT full_name, push_name, verified_name, phone
@@ -563,6 +570,26 @@ func (s *Server) resolveRecipient(ctx context.Context, jid string) (string, bool
 		return "+" + phone.String, true
 	}
 	return jid, true
+}
+
+// resolveGroupRecipient labels a draft addressed to a group with the group's
+// subject. A group has no contacts row, so the contact lookup always missed
+// and the preview echoed the raw JID: the user was asked to approve a send to
+// "120363...@g.us" with nothing saying which group that is.
+//
+// The subject is chats.name, which UpsertGroupChat keeps current. The label
+// ends in "(group)" because a group can carry a person's name, and the preview
+// must not read like that person's direct chat. A group the bridge has no
+// subject for keeps the JID and reports no hit, as before.
+func (s *Server) resolveGroupRecipient(ctx context.Context, jid string) (string, bool) {
+	var name sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT name FROM chats WHERE jid = ? AND chat_type = 'group'`, jid,
+	).Scan(&name)
+	if err != nil || strings.TrimSpace(name.String) == "" {
+		return jid, false
+	}
+	return strings.TrimSpace(name.String) + " (group)", true
 }
 
 func nullString(s string) any {

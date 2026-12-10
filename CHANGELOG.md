@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **A draft to a group shows the group's name.** The preview read before `confirm_send` named a group by its raw JID (`120363...@g.us`), because the recipient was only looked up among contacts and a group is not one. `recipient_display` is now the group's subject followed by `(group)`, so a group that carries a person's name cannot be read as that person's direct chat, and `recipient_contact_hit` is true. A group the bridge has no subject for still shows its JID with `recipient_contact_hit` false.
+
 ## [0.7.0] - 2026-12-10
 
 ### Fixed
