@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import datetime
 import difflib
+import errno
 import filecmp
 import json
 import os
@@ -75,6 +76,9 @@ CLOCK_OFFSETS = (60, -60, 1440, -1440, 1500, -1500, 1380, -1380)
 # What keeps a value from reading back as itself in YAML when written without quotes.
 PLAIN_UNSAFE = re.compile(r"""^[-?:,\[\]{}#&*!|>'"%@`]|: |\s#|:$|^\s|\s$|[\x00-\x1f]""")
 YAML_WORDS = {"true", "false", "yes", "no", "on", "off", "null", "y", "n", "~"}
+# Characters a YAML reader refuses, or reads as a line break, inside a quoted value.
+NEEDS_ESCAPE = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f%s]" % "".join(
+    map(chr, (0x2028, 0x2029, 0xFFFE, 0xFFFF))))
 # Frontmatter keys the exporters own. Any other single-line key is a downstream tool's or the
 # member's, and the combined file keeps it.
 EXPORTER_KEYS = {
@@ -115,10 +119,18 @@ def _scalar(v: str) -> str:
 
 
 def yaml_scalar(value: str, style: str) -> str:
-    """value as a YAML scalar in a line's quote style (' or " or none), quoted when it must be."""
+    """value as a YAML scalar in a line's quote style (' or " or none), quoted when it must be:
+    plain only when it starts with a letter (never read back as a number, a date or null), double
+    quotes with escapes when it holds a character YAML cannot hold as it is."""
+    if NEEDS_ESCAPE.search(value):
+        style = '"'
     if style == '"':
-        return json.dumps(value, ensure_ascii=False)
-    if style == "'" or not value or PLAIN_UNSAFE.search(value) or value.lower() in YAML_WORDS:
+        out = json.dumps(value, ensure_ascii=False)
+        return NEEDS_ESCAPE.sub(lambda m: chr(92) + "u%04x" % ord(m.group()), out)
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) and not style:
+        return value  # a date, written as the exporter writes it
+    if (style == "'" or not value or not value[0].isalpha() or PLAIN_UNSAFE.search(value)
+            or value.lower() in YAML_WORDS):
         return "'" + value.replace("'", "''") + "'"
     return value
 
@@ -228,6 +240,19 @@ def fold_name(name: str) -> str:
     return unicodedata.normalize("NFC", name or "").strip().casefold()
 
 
+def name_words(name: str) -> list:
+    """A name's words without accents, case or punctuation: "Inés E." is ["ines", "e"]."""
+    s = unicodedata.normalize("NFKD", name or "")
+    return re.findall(r"[^\W_]+", "".join(c for c in s if not unicodedata.combining(c)).casefold())
+
+
+def fuller_name(theirs: str, mine: str) -> bool:
+    """theirs is a fuller form of mine: each word of mine starts the same word of theirs ("Pat E."
+    and "Pat Example", "Ines" and "Inés Ejemplo"), and theirs says more."""
+    a, b = name_words(theirs), name_words(mine)
+    return bool(b) and len(a) >= len(b) and a != b and all(x.startswith(y) for x, y in zip(a, b))
+
+
 # --- chat body ------------------------------------------------------------------------------
 
 def _minute(hh: str, mm: str, ampm: str) -> int:
@@ -303,6 +328,49 @@ def parse_body(body: str, quotes: bool = False):
     return pre, days, final
 
 
+def read_days(body: str):
+    """(lines before the first day, [(date, [message, ...])]) read without the layout's rules
+    (blank lines, days in order), or None when no day holds a message: what a file that does not
+    read back exactly holds, to combine into another file, never to rebuild it from. The lines
+    before the first day are None when a message line is among them."""
+    pre: list = []
+    days: dict = {}
+    date = msg = None
+    for line in body.split("\n"):
+        d = DAY.fullmatch(line)
+        if d:
+            try:
+                datetime.date.fromisoformat(d.group(1))
+            except ValueError:
+                d = None
+        if d:
+            date, msg = d.group(1), None
+            continue
+        m = MESSAGE.fullmatch(line)
+        if m and date and int(m.group(1)) <= 12 and int(m.group(2)) <= 59:
+            sender, sep, text = m.group(4).partition(": ")
+            if not sep and m.group(4).endswith(":"):
+                sender, sep = m.group(4)[:-1], ":"
+            if sep:
+                msg = [_minute(m.group(1), m.group(2), m.group(3)), sender, [text], [], sep]
+                days.setdefault(date, []).append(msg)
+                continue
+        if date is None:
+            pre.append(line)
+        elif msg is not None:
+            msg[2].append(line)
+    if not days:
+        return None
+    for msgs in days.values():
+        for msg in msgs:
+            while len(msg[2]) > 1 and not msg[2][-1].strip():
+                msg[2].pop()  # the blank line that closes a day
+        msgs.sort(key=lambda m: m[0])
+    if any(MESSAGE.fullmatch(line) for line in pre):
+        pre = None
+    return pre, sorted(days.items())
+
+
 def render_body(pre: list, days: list, final: bool) -> str:
     out = list(pre)
     for i, (date, msgs) in enumerate(days):
@@ -328,11 +396,28 @@ class ChatFile:
         self.fields = parse_fields(self.fm) if m else {}
         self.identity = identity_from_fields(self.fields)
         self.layout = None
+        self.loose = None  # (lines before the first day, days) of a body that does not read back
         if m and exact:
             body = text[m.end():]
             layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat")
             if layout is not None and render_body(*layout) == body:
                 self.layout = layout
+            else:
+                self.loose = read_days(body)
+
+    @property
+    def days(self):
+        """Its days to combine from: the layout's, else what a lenient read finds, else None."""
+        if self.layout is not None:
+            return self.layout[1]
+        return self.loose[1] if self.loose else None
+
+    @property
+    def pre(self):
+        """Its lines before the first day, kept as they are; None when they cannot be told apart."""
+        if self.layout is not None:
+            return self.layout[0]
+        return self.loose[0] if self.loose else None
 
     @classmethod
     def read(cls, path: Path):
@@ -425,17 +510,26 @@ def time_shift(ours: list, theirs: list) -> int:
 
 
 def missing_from(ours: list, theirs: list, shift: int) -> list:
-    """The copy's messages we do not hold. A message we hold may have been written again
+    """The copy's messages we do not hold (see compare)."""
+    return compare(ours, theirs, shift)[0]
+
+
+def compare(ours: list, theirs: list, shift: int) -> tuple:
+    """(the copy's messages we do not hold, [(our message, the copy's fuller version of it)]). A message we hold may have been written again
     differently (a sender's name became known, a transcript arrived, the text was cleaned or
     edited), or by a clock an hour or a day off the rest of the copy's (CLOCK_OFFSETS). In order,
     a message is ours when we hold one with: the same minute, side and text; the same minute and
     text; either of those at an hour or a day off, once the copy shares messages with us at its own
-    gap and two different lines on two different days show that offset (a clock that disagrees
-    does so all season, a line that repeats by chance does not); the same minute and side and an
-    alike text. Two different messages are never one: a line that only repeats at another time, or
-    only shares a minute and sender, is kept."""
+    gap and that offset shows on two different lines on two different days, or on three lines of
+    12 or more characters that each copy holds once (a clock that disagrees does so all season, a
+    line that repeats by chance does not); the same minute and side and the most alike text. Two
+    different messages are never one: a line that only repeats at another time, or only shares a
+    minute and sender, is kept. A copy's version of a message we hold that says more (a note
+    typed under it, or its text before an edit) is reported: the result keeps the newest text, and
+    the file holding the other keeps a copy in the moved folder."""
     used = [False] * len(ours)
     left = list(range(len(theirs)))
+    fuller: list = []
 
     def exact(key, offset=0):
         nonlocal left
@@ -457,6 +551,8 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
         if not any(used):
             return []  # a copy that shares nothing with ours shows no offset, only repeated lines
         free = {(t, side, text) for i, (t, side, text, _) in enumerate(ours) if not used[i]}
+        held_ours = Counter((side, text) for _, side, text, _ in ours)
+        held_theirs = Counter((side, text) for _, side, text, _ in theirs)
         lines, days = defaultdict(set), defaultdict(set)  # offset -> the lines and days showing it
         for j in left:
             t, side, text, _ = theirs[j]
@@ -464,8 +560,14 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
                 if (t + shift + offset, side, text) in free:
                     lines[offset].add((side, text))
                     days[offset].add(t // 1440)
+
+        def shown(o) -> bool:
+            unique = [k for k in lines[o]
+                      if len(k[1]) >= 12 and held_ours[k] == 1 and held_theirs[k] == 1]
+            return (len(lines[o]) >= 2 and len(days[o]) >= 2) or len(unique) >= 3
+
         ranked = sorted(lines, key=lambda o: (-len(lines[o]), CLOCK_OFFSETS.index(o)))
-        return [o for o in ranked if len(lines[o]) >= 2 and len(days[o]) >= 2]
+        return [o for o in ranked if shown(o)]
 
     def same_minute():
         nonlocal left
@@ -475,13 +577,17 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
                 index[(t, side)].append(i)
         rest = []
         for j in left:
-            t, side, text, _ = theirs[j]
-            hit = next((i for i in index.get((t + shift, side), ())
-                        if not used[i] and alike(ours[i][2], text)), None)
-            if hit is None:
+            t, side, text, m = theirs[j]
+            scored = [(likeness(ours[i][3], m), i) for i in index.get((t + shift, side), ())
+                      if not used[i]]
+            scored = [(score, i) for score, i in scored if score > 0]
+            if not scored:
                 rest.append(j)
-            else:
-                used[hit] = True
+                continue
+            hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
+            used[hit] = True
+            if says_more(m, ours[hit][3]):
+                fuller.append((ours[hit][3], m))
         left = rest
 
     exact(lambda t, s, x: (t, s, x))
@@ -490,21 +596,66 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x), offset)
     same_minute()
-    return [theirs[j] for j in left]
+    return [theirs[j] for j in left], fuller
+
+
+def _text(message) -> str:
+    return match_text("\n".join(message[2]))
+
+
+def likeness(a, b) -> float:
+    """How alike two messages sent the same minute by the same side are: 0 when they are two
+    messages. One whose first line is the other's whole text, with lines added under it, is
+    the same message too (a note written under it)."""
+    x, y = _text(a), _text(b)
+    head = match_text(a[2][0])
+    first = (bool(head) and len(a[2]) != len(b[2]) and head == match_text(b[2][0])
+             and head in (x, y))
+    if not (first or alike(x, y)):
+        return 0.0
+    return max(difflib.SequenceMatcher(None, x, y, autojunk=False).ratio(), 0.01)
+
+
+def holds_more(copy, text: str, direct: bool) -> bool:
+    """A message in copy says more than the same message in text, which is to replace it."""
+    result = ChatFile(copy.path, text)
+    if result.layout is None or not copy.days:
+        return False
+    ours, theirs = timeline(result.layout[1], direct), timeline(copy.days, direct)
+    return bool(compare(ours, theirs, time_shift(ours, theirs))[1])
+
+
+def says_more(theirs, ours) -> bool:
+    """The copy's version of a message holds ours and more."""
+    x, y = _text(theirs), _text(ours)
+    return len(x) > len(y) and y in x
 
 
 def alike(a: str, b: str) -> bool:
-    """Two renderings of one message: both attachments or placeholders (one rendered by two
-    exporter versions), one holding the other (a caption or transcript added), or most of the
-    text the same (cleaned or edited)."""
-    if a.startswith("[") and b.startswith("["):
+    """Two renderings of one message: the same kind of attachment or placeholder ("[Audio]" and
+    "[Audio] transcript", "[document: a.pdf]" and "[document] [a.pdf]"), one text holding the
+    other (a caption added), or most of the text the same (cleaned or edited). Short texts are
+    alike only when equal: "ok" and "okay" may be two messages."""
+    if a == b:
         return True
+    kind_a, kind_b = bracket_kind(a), bracket_kind(b)
+    if kind_a and kind_b:
+        return kind_a == kind_b
     if not a or not b:
         return (a or b).startswith("[")
+    if min(len(a), len(b)) < 8:
+        return False
     if a in b or b in a:
-        return min(len(a), len(b)) >= 8
+        return True
     m = difflib.SequenceMatcher(None, a, b, autojunk=False)
     return m.quick_ratio() >= 0.6 and m.ratio() >= 0.6
+
+
+def bracket_kind(text: str) -> str:
+    """The first word inside an attachment or placeholder line: "[Contact: Pat]" is a contact.
+    Empty for any other text, such as one that opens with a link ("[[Pat]] wrote")."""
+    m = re.match(r"\[\s*([^\W\d_]+)", text)
+    return m.group(1).casefold() if m else ""
 
 
 def _set_line(lines: list, key: str, value) -> None:
@@ -542,7 +693,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     under name_file's name. pre_from, the copy the result replaces, keeps what it holds above its
     first day (a note the member wrote under the heading)."""
     _, days, final = incoming.layout
-    pre = list((pre_from or incoming).layout[0])
+    pre = list((pre_from or incoming).pre)
     by_date = {date: [[m[0], m[1], list(m[2]), list(m[3]), m[4]] for m in msgs]
                for date, msgs in days}
     direct = incoming.direct()
@@ -553,7 +704,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     ours = flat()
     added = 0
     for c in copies:
-        theirs = timeline(c.layout[1], direct)
+        theirs = timeline(c.days, direct)
         shift = time_shift(ours, theirs)
         missing = missing_from(ours, theirs, shift)
         for t, _, _, m in missing:
@@ -633,12 +784,30 @@ class Mover:
 
     def move(self, path: Path) -> None:
         target = self._free(path.relative_to(self.vault))
-        shutil.move(str(path), str(target))
+        try:
+            os.rename(path, target)  # a move that fails leaves no copy behind
+        except OSError as e:
+            if e.errno != errno.EXDEV:
+                raise
+            shutil.move(str(path), str(target))
         self.moved.append(f"{path.relative_to(self.vault)} -> {target}")
 
+    def preserve(self, path: Path) -> Path:
+        """A copy of path in the moved folder, made before path is replaced."""
+        target = self._free(path.relative_to(self.vault))
+        try:
+            shutil.copy2(path, target)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return target
+
     def keep_copy(self, src: Path, rel: Path) -> None:
-        target = self._free(rel, "(incoming shorter)")
-        shutil.copy2(src, target)
+        """Tonight's export beside a vault file that holds more: one copy a day, which later runs
+        replace, never a new one each run."""
+        target = self.base / rel
+        target = target.with_name(f"{target.stem} (incoming shorter){target.suffix}")
+        os.replace(stage_text(target, None, src), target)
         self.moved.append(f"incoming {rel} (shorter) -> {target}")
 
 
@@ -658,6 +827,19 @@ def stage_text(path: Path, text, src: Path = None) -> Path:
         tmp.unlink(missing_ok=True)
         raise
     return tmp
+
+
+def cut_short(copy: Path, whole: Path) -> bool:
+    """copy holds only the first part of whole: a copy that a full disk or a stopped run cut off."""
+    if copy.stat().st_size >= whole.stat().st_size:
+        return False
+    with open(copy, "rb") as a, open(whole, "rb") as b:
+        while True:
+            part = a.read(1 << 20)
+            if not part:
+                return True
+            if part != b.read(len(part)):
+                return False
 
 
 def index_vault(vault: Path, skip: Path) -> dict:
@@ -706,7 +888,6 @@ class Run:
     def stage(self, path: Path, text: str):
         """A temporary file holding text, to replace path with; None when path already holds
         exactly this text."""
-        self.taken.add(path_key(path))
         try:
             if path.read_text(encoding="utf-8") == text:
                 return None
@@ -714,29 +895,47 @@ class Run:
             pass
         return stage_text(path, text)
 
+    def replace(self, staged: Path, path: Path, keep_old: bool) -> None:
+        """Put staged at path in one step. keep_old: a copy of the file at path goes to the moved
+        folder first, as the new text may not hold all of it. A failure removes the staged file and
+        that copy again, so it changes nothing."""
+        try:
+            kept = self.mover.preserve(path) if keep_old and path.exists() else None
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+        try:
+            os.replace(staged, path)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            if kept is not None:
+                kept.unlink(missing_ok=True)
+            raise
+        if kept is not None:
+            self.mover.moved.append(f"{path.relative_to(self.vault)} -> {kept}")
+        self.taken.add(path_key(path))
+
+    def attachment(self, src: Path, rel: Path) -> None:
+        """An attachment the vault lacks, or holds cut short, is copied in whole and in one step."""
+        dst = self.vault / rel
+        existed = dst.exists()
+        self.replace(stage_text(dst, None, src), dst, keep_old=False)
+        self.stats["updated" if existed else "new"] += 1
+
     def at_own_path(self, src: Path, rel: Path, inc) -> None:
         """No combining: the export lands at its own path when that path is free or holds fewer
-        messages (the file there is moved aside first); otherwise the vault file stays and the
-        export is kept aside."""
+        messages (a copy of the file there goes to the moved folder first); otherwise the vault
+        file stays and the export is kept aside."""
         dst = self.vault / rel
         if not dst.exists():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dst)
-            self.taken.add(path_key(dst))
+            self.replace(stage_text(dst, None, src), dst, keep_old=False)
             self.stats["new"] += 1
             return
         theirs = ChatFile.read(dst)
         s = inc.count() if inc else -1
         d = theirs.count() if theirs else -1
         if s >= 0 and d >= 0 and s >= d:
-            staged = stage_text(dst, None, src)  # copied first, so a failed copy moves nothing
-            try:
-                self.move_aside(dst)
-            except BaseException:
-                staged.unlink(missing_ok=True)
-                raise
-            os.replace(staged, dst)
-            self.taken.add(path_key(dst))
+            self.replace(stage_text(dst, None, src), dst, keep_old=True)
             self.stats["updated"] += 1
         else:
             self.mover.keep_copy(src, rel)
@@ -745,11 +944,11 @@ class Run:
 
     def chat(self, src: Path, rel: Path, inc: ChatFile, copies: list, own_paths: set) -> None:
         dst = self.vault / rel
-        unreadable = [c for c in copies if c.layout is None]
-        if inc.layout is None or any(same_path(c.path, dst) for c in unreadable):
-            self.notes.append(f"not combined (layout not read back exactly): {rel}")
+        if inc.layout is None:
+            self.notes.append(f"not combined (tonight's export does not read back exactly): {rel}")
             self.at_own_path(src, rel, inc)
             return
+        unreadable = [c for c in copies if c.layout is None]
         copies = [c for c in copies if c.layout is not None]
         dst_is_copy = any(same_path(c.path, dst) for c in copies)
         # The name: the export's own, unless a copy has a better one: any real name when the
@@ -762,16 +961,18 @@ class Run:
             if (not is_real_name(c.path.stem) or path_key(c.path) in own_paths
                     or path_key(c.path) in self.taken):
                 return False
-            theirs = fold_name(c.display())
-            return mine is None or (len(theirs) > len(mine) and theirs.startswith(mine))
+            return mine is None or fuller_name(c.display(), inc.display())
 
         better = [c for c in copies if better_name(c)]
         name_file = max(better, key=lambda c: (c.last_ts(), c.count(), c.path.name)) if better else inc
         target = dst if name_file is inc else name_file.path
+        # A file at the target path that does not read back exactly is never rebuilt: a copy of
+        # it goes to the moved folder, and the messages a lenient read finds in it are combined.
+        replaced = next((c for c in unreadable if same_path(c.path, target)), None)
         # A copy with a note above its first day is combined only into the file it is, so the
         # note stays; elsewhere it is left where it is, like a copy that does not read back.
-        kept_apart = unreadable + [c for c in copies
-                                   if not c.plain_pre() and not same_path(c.path, target)]
+        kept_apart = [c for c in unreadable if c is not replaced] + [
+            c for c in copies if not c.plain_pre() and not same_path(c.path, target)]
         copies = [c for c in copies if c.plain_pre() or same_path(c.path, target)]
         for c in kept_apart:
             self.notes.append(f"left where it is (layout not read back exactly, or a note above its "
@@ -779,27 +980,40 @@ class Run:
         # The copy at the target path first, then the fullest ones.
         order = sorted(copies, key=lambda c: (not same_path(c.path, target), -c.count(), c.path.name))
         pre_from = next((c for c in copies if same_path(c.path, target)), None)
+        if replaced is not None:
+            self.notes.append(f"combined from a lenient read, a copy kept in the moved folder "
+                              f"(layout not read back exactly): {replaced.path.relative_to(self.vault)}")
+            if replaced.days:
+                order = [replaced] + order
+            if replaced.pre is not None:
+                pre_from = replaced
         text, added = combine(inc, order, name_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
-        # Written first, moved after: a failed write leaves every copy where it was.
+        # Written first, moved after: a failed write leaves every copy where it was. A file at the
+        # target path keeps a copy in the moved folder unless the result holds all of it: another
+        # chat's file, one that does not read back exactly, or one with a fuller version of a
+        # message (a note typed under it, or its text before an edit).
         staged = self.stage(target, text)
-        try:
-            if same_path(target, dst) and dst.exists() and not dst_is_copy:
-                self.move_aside(dst)  # a file of another chat at the export's path
-            for c in others:
-                self.move_aside(c.path)
-        except BaseException:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
-            raise
         if staged is not None:
-            os.replace(staged, target)
+            self.replace(staged, target, keep_old=replaced is not None or (
+                same_path(target, dst) and dst.exists() and not dst_is_copy) or (
+                pre_from is not None and holds_more(pre_from, text, inc.direct())))
+        else:
+            self.taken.add(path_key(target))
+        # The result now holds every message of the other copies, so a copy that fails to move
+        # stays as a duplicate, never as the only home of its messages.
+        for c in others:
+            try:
+                self.move_aside(c.path)
+            except OSError as e:
+                self.errors.append(f"{c.path.relative_to(self.vault)}: not moved aside, its messages "
+                                   f"are also in {target.name} ({e.strerror or e})")
         if staged is None and not others:
             self.stats["unchanged"] += 1
         elif added or others:
             self.stats["combined"] += 1
             self.stats["messages from other copies"] += added
-        elif copies:
+        elif copies or replaced is not None:
             self.stats["updated"] += 1
         else:
             self.stats["new"] += 1
@@ -811,8 +1025,10 @@ class Run:
         for src in sorted(p for p in self.scratch.rglob("*") if p.is_file() and p.name != ".DS_Store"):
             rel = src.relative_to(self.scratch)
             dst = self.vault / rel
-            # An attachment keeps its first copy, so only a chat file is compared.
-            if dst.is_file() and (src.suffix != ".md" or filecmp.cmp(src, dst, shallow=False)):
+            # An attachment keeps its first copy unless that copy was cut short, so only a chat
+            # file's text is compared.
+            if dst.is_file() and (not cut_short(dst, src) if src.suffix != ".md"
+                                  else filecmp.cmp(src, dst, shallow=False)):
                 self.stats["unchanged"] += 1
             else:
                 written.append((src, rel))
@@ -844,21 +1060,15 @@ class Run:
 
         own_paths = {path_key(self.vault / rel) for _, rel, _, _ in plans}
         for src, rel, inc, copies in plans:
-            if src.suffix != ".md":
-                if (self.vault / rel).exists():
-                    self.stats["unchanged"] += 1  # an attachment keeps its first copy
+            try:
+                if src.suffix != ".md":
+                    self.attachment(src, rel)
+                elif inc is None or inc.identity is None:
+                    self.at_own_path(src, rel, inc)
                 else:
-                    (self.vault / rel).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, self.vault / rel)
-                    self.stats["new"] += 1
-            else:
-                try:
-                    if inc is None or inc.identity is None:
-                        self.at_own_path(src, rel, inc)
-                    else:
-                        self.chat(src, rel, inc, copies, own_paths)
-                except OSError as e:  # one chat's failure (a full disk) never stops the others
-                    self.errors.append(f"{rel}: {e.__class__.__name__}: {e.strerror or e}")
+                    self.chat(src, rel, inc, copies, own_paths)
+            except OSError as e:  # one file's failure (a full disk) never stops the others
+                self.errors.append(f"{rel}: {e.__class__.__name__}: {e.strerror or e}")
 
         s = self.stats
         print(f"merge: {s['new']} new, {s['updated']} updated, {s['unchanged']} unchanged, "
@@ -872,7 +1082,7 @@ class Run:
         for line in self.mover.moved[:50]:
             print("  moved:", line)
         for line in self.errors:
-            print("  FAILED, left as it was:", line)
+            print("  FAILED:", line)
         return 1 if self.errors else 0
 
 
