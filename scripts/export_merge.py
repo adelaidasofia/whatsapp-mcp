@@ -666,11 +666,11 @@ class Run:
                 self.move_aside(c.path)
         wrote = self.write(target, text)
         others = [c for c in copies if not same_path(c.path, target)]
-        if added or others:
+        if not wrote and not others:
+            self.stats["unchanged"] += 1
+        elif added or others:
             self.stats["combined"] += 1
             self.stats["messages from other copies"] += added
-        elif not wrote:
-            self.stats["unchanged"] += 1
         elif copies:
             self.stats["updated"] += 1
         else:
