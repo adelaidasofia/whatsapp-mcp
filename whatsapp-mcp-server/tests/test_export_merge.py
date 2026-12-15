@@ -9,10 +9,13 @@ Every identity, name and message below is made up (555 numbers, invented ids).
 from __future__ import annotations
 
 import datetime
+import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "export_merge.py"
 
@@ -70,7 +73,7 @@ def folders(tmp_path: Path):
     return vault, tmp_path / "scratch"
 
 
-def export(vault: Path, scratch: Path, written: dict) -> str:
+def export(vault: Path, scratch: Path, written: dict, expect_exit: int = 0) -> str:
     """One wrapper run: the scratch folder starts as a copy of the vault, the exporter writes
     `written` into it, and the merge brings it back."""
     if scratch.exists():
@@ -81,7 +84,7 @@ def export(vault: Path, scratch: Path, written: dict) -> str:
         (scratch / name).write_bytes(text.encode("utf-8"))
     r = subprocess.run([sys.executable, "-I", str(SCRIPT), str(vault), str(scratch)],
                        capture_output=True, text=True, encoding="utf-8")
-    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.returncode == expect_exit, r.stdout + r.stderr
     return r.stdout
 
 
@@ -190,11 +193,13 @@ def test_a_copy_that_dated_evening_messages_by_the_next_day_is_lined_up_not_doub
     # (UTC-5) a message sent at 9 PM landed under the next day.
     old = {"2026-03-01": [(600, "Pat Example", "a morning message about the trip")],
            "2026-03-02": [(1260, "Pat Example", "an evening message about the trip"),
-                          (1270, "You", "my evening reply about the trip")]}
+                          (1270, "You", "my evening reply about the trip")],
+           "2026-03-03": [(1290, "Pat Example", "jaja"), (1300, "You", "good night")]}
     (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, old).encode("utf-8"))
     new = {"2026-03-01": [(600, "Pat Example", "a morning message about the trip"),
                           (1260, "Pat Example", "an evening message about the trip"),
                           (1270, "You", "my evening reply about the trip")],
+           "2026-03-02": [(1290, "Pat Example", "jaja"), (1300, "You", "good night")],
            "2026-11-01": [(600, "You", "november")]}
 
     export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, new, ts=1797500000)})
@@ -204,6 +209,7 @@ def test_a_copy_that_dated_evening_messages_by_the_next_day_is_lined_up_not_doub
         ("2026-03-01", "a morning message about the trip"),
         ("2026-03-01", "an evening message about the trip"),
         ("2026-03-01", "my evening reply about the trip"),
+        ("2026-03-02", "jaja"), ("2026-03-02", "good night"),
         ("2026-11-01", "november")]
 
 
@@ -303,7 +309,7 @@ def test_a_file_whose_layout_cannot_be_read_back_is_never_rebuilt(tmp_path):
 
     assert names(vault) == ["Pat Example (notes).md", "Pat Example.md"]
     assert (vault / "Pat Example (notes).md").read_text(encoding="utf-8") == odd
-    assert "not combined" in out
+    assert "left where it is" in out
 
 
 def test_messages_that_span_several_lines_survive(tmp_path):
@@ -396,6 +402,226 @@ def test_an_imessage_reply_keeps_its_quote_when_a_message_lands_before_it(tmp_pa
     export(vault, scratch, {"Pat Example.md": pat_imessage(2, day % "")})
 
     assert (vault / "Pat Example.md").read_text(encoding="utf-8") == pat_imessage(3, day % aside)
+
+
+def test_a_line_that_only_repeats_at_another_time_is_kept(tmp_path):
+    vault, scratch = folders(tmp_path)
+    # The vault copy holds an evening the database no longer has. The same lines come back the
+    # next evening, two at the same minute and one 45 minutes later: they are other messages.
+    old = {"2026-02-15": [(600, "You", "a message both hold")],
+           "2026-03-01": [(1080, "Pat Example", "Ya llegué"), (1260, "Pat Example", "Llegaste bien?"),
+                          (1320, "You", "Buenas noches")]}
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, old).encode("utf-8"))
+    new = {"2026-02-15": [(600, "You", "a message both hold")],
+           "2026-03-02": [(1080, "Pat Example", "Ya llegué"), (1305, "Pat Example", "Llegaste bien?"),
+                          (1320, "You", "Buenas noches")],
+           "2026-11-01": [(600, "You", "november")]}
+
+    export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, new, ts=1797500000)})
+
+    got = messages(vault / "Pat Example.md")
+    assert [(d, s, t) for d, s, _, t in got] == [
+        ("2026-02-15", "10:00 AM", "a message both hold"),
+        ("2026-03-01", "06:00 PM", "Ya llegué"), ("2026-03-01", "09:00 PM", "Llegaste bien?"),
+        ("2026-03-01", "10:00 PM", "Buenas noches"),
+        ("2026-03-02", "06:00 PM", "Ya llegué"), ("2026-03-02", "09:45 PM", "Llegaste bien?"),
+        ("2026-03-02", "10:00 PM", "Buenas noches"),
+        ("2026-11-01", "10:00 AM", "november")]
+
+
+def test_daylight_saving_time_on_one_side_doubles_no_line(tmp_path):
+    vault, scratch = folders(tmp_path)
+    # The vault copy was written in New York, which runs an hour ahead of Bogota in summer only;
+    # tonight's export is written in Bogota. Short lines repeat, one copy keeps stray spacing and
+    # an invisible character.
+    def days(summer_gap, stray=""):
+        d = {}
+        for i in range(1, 4):
+            d["2026-08-0%d" % i] = [(600 + summer_gap + i, "Pat Example", "summer plan %d%s" % (i, stray)),
+                                    (660 + summer_gap + i, "You", "ok" + stray)]
+        for i in range(1, 4):
+            d["2026-11-2%d" % i] = [(600 + i, "Pat Example", "winter plan %d" % i),
+                                    (660 + i, "You", "ok")]
+        return d
+    ny = days(60, stray=" ​")
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, ny).encode("utf-8"))
+    bogota = days(0)
+    bogota["2026-12-15"] = [(600, "Pat Example", "december")]
+
+    export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, bogota, ts=1797500000)})
+
+    got = messages(vault / "Pat Example.md")
+    assert len(got) == 13
+    assert [(d, s, t) for d, s, _, t in got][:2] == [("2026-08-01", "10:01 AM", "summer plan 1"),
+                                                     ("2026-08-01", "11:01 AM", "ok")]
+
+
+def test_imessage_seen_at_times_in_another_time_zone_double_no_message(tmp_path):
+    vault, scratch = imessage_folders(tmp_path)
+    # "[seen at …]" is written in the local time zone, so in summer the New York copy shows other
+    # times than the Bogota export for the same read message.
+    def body(summer_gap):
+        days = []
+        for date, gap in (("2026-08-01", summer_gap), ("2026-08-02", summer_gap),
+                          ("2026-11-21", 0), ("2026-11-22", 0)):
+            days.append("## %s\n\n**%s** Pat Example: a question on %s\n**%s** You: an answer on %s "
+                        "[seen at %s]" % (date, clock(600 + gap), date, clock(610 + gap), date,
+                                          clock(615 + gap)))
+        return "\n\n".join(days)
+    (vault / "Pat Example.md").write_bytes(pat_imessage(8, body(60)).encode("utf-8"))
+    new = body(0) + "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: december"
+
+    export(vault, scratch, {"Pat Example.md": pat_imessage(9, new)})
+
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == pat_imessage(9, new)
+
+
+def test_a_vault_file_naming_an_alias_the_export_has_not_learned_yet_is_combined(tmp_path):
+    vault, scratch = folders(tmp_path)
+    # A fresh database knows the person by phone number only; the vault file at the same path
+    # also names their LID.
+    old = {"2025-05-01": [(600, "Pat Example", "may history")],
+           "2026-12-01": [(600, "You", "december")]}
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, old, aliases=[LID]).encode("utf-8"))
+    new = {"2026-12-01": [(600, "You", "december")], "2026-12-15": [(600, "Pat Example", "new")]}
+
+    export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, new, ts=1797500000)})
+
+    assert names(vault) == ["Pat Example.md"]
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["may history", "december", "new"]
+    assert moved(vault) == []
+
+
+def test_an_imessage_unknown_email_label_never_replaces_a_real_name(tmp_path):
+    vault, scratch = imessage_folders(tmp_path)
+    def file(contact, body, count):
+        return ("---\nchat_guids:\n- iMessage;-;pat@example.com\ncontact: %s\nkind: direct\n"
+                "last_message_ts: 1797000000\nmessage_count: %d\ntype: imessage-chat\n---\n\n%s"
+                % (contact, count, body))
+    (vault / "Pat Example.md").write_bytes(
+        file("Pat Example", "## 2026-03-01\n\n**10:00 AM** Pat Example: march", 1).encode("utf-8"))
+    unnamed = "Chat with an unknown email address (iMessage) 1a2b3c.md"
+    body = ("## 2026-03-01\n\n**10:00 AM** pat@example.com: march\n\n"
+            "## 2026-11-01\n\n**10:00 AM** pat@example.com: november")
+
+    export(vault, scratch, {unnamed: file("pat@example.com", body, 2)})
+
+    assert names(vault) == ["Pat Example.md"]
+    assert [(w, t) for _, _, w, t in messages(vault / "Pat Example.md")] == [
+        ("Pat Example", "march"), ("Pat Example", "november")]
+
+
+def test_a_name_with_quotes_or_a_colon_is_written_as_valid_yaml(tmp_path):
+    vault, scratch = folders(tmp_path)
+    # The bridge escapes a quote inside its double-quoted contact field.
+    old = chat("Pat Patty Example", PN, {"2026-01-05": [(600, "Pat Patty Example", "january")]})
+    old = old.replace('contact: "Pat Patty Example"', 'contact: "Pat \\"Patty\\" Example"')
+    old = old.replace("Pat Patty Example", 'Pat "Patty" Example')
+    (vault / "Pat -Patty- Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("P", LID, {"2026-11-05": [(600, "P", "november")]}, aliases=[PN], ts=1797500000)
+
+    export(vault, scratch, {"P.md": new})
+
+    assert names(vault) == ["Pat -Patty- Example.md"]
+    text = (vault / "Pat -Patty- Example.md").read_text(encoding="utf-8")
+    assert 'contact: "Pat \\"Patty\\" Example"' in text
+    assert '# WhatsApp: Pat "Patty" Example' in text
+    assert [w for _, _, w, _ in messages(vault / "Pat -Patty- Example.md")] == ['Pat "Patty" Example'] * 2
+
+    # The iMessage exporter writes plain YAML values, quoting only when it must.
+    vault, scratch = imessage_folders(tmp_path / "imessage")
+    def file(contact, body):
+        return ("---\nchat_guid: iMessage;-;+15555550100\ncontact: %s\nkind: direct\n"
+                "last_message_ts: 1797000000\nmessage_count: 1\ntype: imessage-chat\n---\n\n%s"
+                % (contact, body))
+    (vault / "Pat_ Example.md").write_bytes(
+        file("'Pat: Example'", "## 2026-01-05\n\n**10:00 AM** Pat: Example: january").encode("utf-8"))
+
+    export(vault, scratch, {"P.md": file("P", "## 2026-11-05\n\n**10:00 AM** P: november")})
+
+    assert "\ncontact: 'Pat: Example'\n" in (vault / "Pat_ Example.md").read_text(encoding="utf-8")
+
+
+def test_a_note_above_the_first_day_is_kept_and_never_holds_new_messages_back(tmp_path):
+    vault, scratch = folders(tmp_path)
+    note = "# WhatsApp: Pat Example\n\nMet at the conference.\n"
+    old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})
+    (vault / "Pat Example.md").write_bytes(
+        old.replace("# WhatsApp: Pat Example\n", note).encode("utf-8"))
+    other = chat("Pat Example", LID, {"2026-02-01": [(600, "You", "february")]}, aliases=[PN])
+    other = other.replace("# WhatsApp: Pat Example\n", "# WhatsApp: Pat Example\n\nMy notes.\n")
+    (vault / "Pat Example (notes).md").write_bytes(other.encode("utf-8"))
+    new = {"2026-11-02": [(700, "Pat Example", "november")]}
+
+    out = export(vault, scratch, {"Pat Example.md": chat("Pat Example", LID, new, aliases=[PN],
+                                                         ts=1797500000)})
+
+    text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+    assert note in text
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["january", "november"]
+    assert (vault / "Pat Example (notes).md").read_text(encoding="utf-8") == other
+    assert "left where it is" in out
+
+
+def test_a_file_saved_with_windows_line_endings_is_combined(tmp_path):
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})
+    (vault / "Pat Example.md").write_bytes(old.replace("\n", "\r\n").encode("utf-8"))
+    new = {"2026-11-02": [(700, "Pat Example", "november")]}
+
+    export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, new, ts=1797500000)})
+
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["january", "november"]
+
+
+@pytest.mark.skipif(sys.platform == "win32" or not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="needs a folder its owner cannot write to")
+def test_a_failed_write_leaves_every_copy_where_it_was(tmp_path):
+    vault, scratch = folders(tmp_path)
+    (vault / "people").mkdir()
+    old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})
+    (vault / "Pat Example (old).md").write_bytes(old.encode("utf-8"))
+    (vault / "people" / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-11-02": [(700, "Pat Example", "november")]}, ts=1797500000)
+    shutil.copytree(vault, scratch)
+    (scratch / "people" / "Pat Example.md").write_bytes(new.encode("utf-8"))
+    (vault / "people").chmod(0o555)  # the result cannot be written
+    try:
+        r = subprocess.run([sys.executable, "-I", str(SCRIPT), str(vault), str(scratch)],
+                           capture_output=True, text=True, encoding="utf-8")
+    finally:
+        (vault / "people").chmod(0o755)
+
+    assert r.returncode == 1 and "FAILED" in r.stdout
+    assert (vault / "Pat Example (old).md").read_text(encoding="utf-8") == old
+    assert moved(vault) == []
+
+
+def test_a_typed_quote_at_the_end_of_an_imessage_message_stays_with_it(tmp_path):
+    vault, scratch = imessage_folders(tmp_path)
+    typed = "**10:00 AM** Pat Example: the sign said:\n> no parking after 6\n"
+    aside = "**10:05 AM** Pat Example: can you believe it\n"
+    day = "## 2026-03-02\n\n" + typed + "%s**10:10 AM** You: wow"
+    (vault / "Pat Example.md").write_bytes(pat_imessage(3, day % aside).encode("utf-8"))
+    new = day % "" + "\n\n## 2026-12-01\n\n**09:00 AM** You: hi"
+
+    export(vault, scratch, {"Pat Example.md": pat_imessage(3, new)})
+
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == pat_imessage(
+        4, day % aside + "\n\n## 2026-12-01\n\n**09:00 AM** You: hi")
+
+
+def test_two_messages_sent_in_one_minute_both_survive_when_each_copy_has_one(tmp_path):
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, {"2026-03-02": [(540, "Pat Example", "are you coming tonight?")]})
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-03-02": [(540, "Pat Example", "never mind, tomorrow")],
+                                   "2026-03-03": [(600, "You", "see you then")]}, ts=1797500000)
+
+    export(vault, scratch, {"Pat Example.md": new})
+
+    assert sorted(t for *_, t in messages(vault / "Pat Example.md")) == [
+        "are you coming tonight?", "never mind, tomorrow", "see you then"]
 
 
 def test_plain_new_file_and_attachment(tmp_path):
