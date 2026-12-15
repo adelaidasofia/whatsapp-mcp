@@ -195,17 +195,22 @@ def _clock(minute: int) -> str:
     return "%02d:%02d %s" % (h % 12 or 12, minute % 60, "AM" if h < 12 else "PM")
 
 
-def parse_body(body: str):
+def parse_body(body: str, quotes: bool = False):
     """(lines before the first day, [(date, [message, ...])], ends with a blank line) or None.
 
     The exporters write `## YYYY-MM-DD`, a blank line, then one `**HH:MM AM** Sender: text` per
-    message (text may run over several lines), and a blank line between days. A message is
-    [minute of the day, sender, [text lines]].
+    message (text may run over several lines), and a blank line between days. A message with no
+    text may end at its colon (`**HH:MM AM** Sender:`). The iMessage exporter (`quotes`) writes
+    the quote of the message a reply answers as one `> ` line right before the reply, so that
+    line belongs to the reply, not to the message above it; lines a day's first message follows
+    are its own in any file. A message is [minute of the day, sender, [text lines], [lines
+    before it], separator].
     """
     pre: list = []
     days: list = []
     cur = None
     msg = None
+    lead: list = []
 
     def end_day() -> bool:
         # The blank line that closes a day belongs to the layout, not to its last message.
@@ -232,17 +237,24 @@ def parse_body(body: str):
         m = MESSAGE.fullmatch(line) if cur is not None else None
         if m:
             sender, sep, text = m.group(4).partition(": ")
+            if not sep and m.group(4).endswith(":"):
+                sender, sep = m.group(4)[:-1], ":"
             if not sep or int(m.group(1)) > 12 or int(m.group(2)) > 59:
                 return None
-            msg = [_minute(m.group(1), m.group(2), m.group(3)), sender, [text]]
+            if quotes and msg is not None and len(msg[2]) > 1 and msg[2][-1].startswith("> "):
+                lead = [msg[2].pop()]
+            msg = [_minute(m.group(1), m.group(2), m.group(3)), sender, [text], lead, sep]
+            lead = []
             cur.append(msg)
             continue
         if cur is None:
             pre.append(line)
         elif msg is not None:
             msg[2].append(line)
-        elif line.strip():
-            return None
+        elif line.strip() or lead:
+            lead.append(line)  # the blank line under a day heading is the layout's
+    if lead:
+        return None  # lines after the last message heading that no message follows
     final = end_day() if cur is not None else False
     return pre, days, final
 
@@ -251,8 +263,9 @@ def render_body(pre: list, days: list, final: bool) -> str:
     out = list(pre)
     for i, (date, msgs) in enumerate(days):
         out += ["## " + date, ""]
-        for minute, sender, text in msgs:
-            out.append("**%s** %s: %s" % (_clock(minute), sender, text[0]))
+        for minute, sender, text, lead, sep in msgs:
+            out.extend(lead)
+            out.append("**%s** %s%s%s" % (_clock(minute), sender, sep, text[0]))
             out.extend(text[1:])
         if i < len(days) - 1 or final:
             out.append("")
@@ -273,7 +286,7 @@ class ChatFile:
         self.layout = None
         if m and exact:
             body = text[m.end():]
-            layout = parse_body(body)
+            layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat")
             if layout is not None and render_body(*layout) == body:
                 self.layout = layout
 
@@ -449,7 +462,8 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile):
     under name_file's name."""
     pre, days, final = incoming.layout
     pre = list(pre)
-    by_date = {date: [list(m[:2]) + [list(m[2])] for m in msgs] for date, msgs in days}
+    by_date = {date: [[m[0], m[1], list(m[2]), list(m[3]), m[4]] for m in msgs]
+               for date, msgs in days}
     direct = incoming.direct()
 
     def flat():
@@ -464,7 +478,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile):
         for t, _, _, m in missing:
             t += shift
             date = datetime.date.fromordinal(t // 1440).isoformat()
-            msg = [t % 1440, m[1], list(m[2])]
+            msg = [t % 1440, m[1], list(m[2]), list(m[3]), m[4]]
             msgs = by_date.setdefault(date, [])
             j = len(msgs)
             while j > 0 and msgs[j - 1][0] > msg[0]:

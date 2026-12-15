@@ -56,7 +56,9 @@ def messages(path: Path):
             day = line[3:]
         elif line.startswith("**") and day:
             stamp, rest = line[2:].split("** ", 1)
-            who, text = rest.split(": ", 1)
+            who, sep, text = rest.partition(": ")
+            if not sep:
+                who = who[:-1]  # a message with no text ends at its colon
             out.append((day, stamp, who, text))
     return out
 
@@ -291,8 +293,10 @@ def test_untouched_scratch_copies_change_nothing(tmp_path):
 
 def test_a_file_whose_layout_cannot_be_read_back_is_never_rebuilt(tmp_path):
     vault, scratch = folders(tmp_path)
-    odd = chat("Pat Example", PN, {"2026-01-01": [(600, "You", "hello")]}).replace(
-        "## 2026-01-01\n\n", "## 2026-01-01\n\nA note someone typed into the chat file.\n")
+    # A day pasted in out of order by hand: no exporter writes that.
+    odd = chat("Pat Example", PN, {"2026-01-01": [(600, "You", "hello")],
+                                   "2026-02-01": [(600, "You", "later")]}).replace(
+        "## 2026-01-01", "## 2026-03-01")
     (vault / "Pat Example (notes).md").write_bytes(odd.encode("utf-8"))
 
     out = export(vault, scratch, {"Pat Example.md": NEW_EXPORT})
@@ -338,6 +342,60 @@ def test_imessage_copies_combine_too(tmp_path):
     assert [t for *_, t in messages(vault / "Pat Example.md")] == ["may", "november"]
     assert "message_count: 2" in text and "first_message: '2025-05-17'" in text
     assert not text.endswith("\n")  # the iMessage layout is kept as it was
+
+
+def imessage_folders(tmp_path: Path):
+    vault = tmp_path / "Vault" / "🤖 AI Chats" / "iMessage"
+    vault.mkdir(parents=True)
+    (tmp_path / "Vault" / "⚙️ Meta").mkdir()
+    return vault, tmp_path / "scratch"
+
+
+def pat_imessage(count: int, body: str) -> str:
+    """An iMessage chat file with Pat Example, in the iMessage exporter's layout."""
+    return ("---\nchat_guids:\n- iMessage;-;+15555550100\ncontact: 'Pat Example'\nkind: direct\n"
+            f"last_message_ts: 1797000000\nmessage_count: {count}\ntype: imessage-chat\n---\n\n"
+            + body)
+
+
+def test_imessage_replies_and_empty_messages_combine_too(tmp_path):
+    # The iMessage exporter writes a reply's quote on the line before it, so a day can open with
+    # a quote, and a message with no text ends at its colon. A vault copy with both, and with an
+    # older day the database no longer has, still takes in the new message.
+    vault, scratch = imessage_folders(tmp_path)
+    march = ("## 2026-03-01\n\n**10:00 AM** Pat Example: march\n  ↳ ❤️ You reacted\n"
+             "**10:30 AM** You: march two\n\n")
+    reply = ("## 2026-03-02\n\n> Pat Example: march\n**09:00 AM** You: a reply\n"
+             "**09:05 AM** Pat Example:\n  ↳ 👍 You reacted")
+    december = "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: december"
+    (vault / "Pat Example.md").write_bytes(pat_imessage(4, march + reply).encode("utf-8"))
+
+    export(vault, scratch, {"Pat Example.md": pat_imessage(3, reply + december)})
+
+    combined = pat_imessage(5, march + reply + december)
+    assert names(vault) == ["Pat Example.md"]
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == combined
+    assert [(d, w, t) for d, _, w, t in messages(vault / "Pat Example.md")] == [
+        ("2026-03-01", "Pat Example", "march"), ("2026-03-01", "You", "march two"),
+        ("2026-03-02", "You", "a reply"), ("2026-03-02", "Pat Example", ""),
+        ("2026-12-15", "Pat Example", "december")]
+
+    out = export(vault, scratch, {"Pat Example.md": pat_imessage(3, reply + december)})
+
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == combined
+    assert "1 unchanged" in out and "0 moved aside" in out
+
+
+def test_an_imessage_reply_keeps_its_quote_when_a_message_lands_before_it(tmp_path):
+    vault, scratch = imessage_folders(tmp_path)
+    day = ("## 2026-03-02\n\n**09:00 AM** You: a question\n%s"
+           "> You: a question\n**09:20 AM** Pat Example: the answer")
+    aside = "**09:10 AM** Pat Example: an aside\n"
+    (vault / "Pat Example.md").write_bytes(pat_imessage(3, day % aside).encode("utf-8"))
+
+    export(vault, scratch, {"Pat Example.md": pat_imessage(2, day % "")})
+
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == pat_imessage(3, day % aside)
 
 
 def test_plain_new_file_and_attachment(tmp_path):
