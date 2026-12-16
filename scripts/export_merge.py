@@ -622,16 +622,17 @@ def time_shift(ours: list, theirs: list) -> int:
 
 
 def shares_message(copy: ChatFile, inc: ChatFile) -> bool:
-    """The copy holds a message the export holds too, as combine pairs them (see compare): its
-    line, or another version of it (its text before an edit, an attachment with or without its
-    caption or transcript, a marker for it), at the same minute or at the gap a copy written in
-    another time zone shows. A file no read finds a message in shares none."""
+    """The copy holds a message the export holds too: the same side and text at the same minute,
+    or at the gap a copy written in another time zone shows. A file no read finds a message in
+    shares none."""
     if not copy.days or not inc.days:
         return False
     direct = inc.direct()
-    ours, theirs = timeline(inc.days, direct), timeline(copy.days, direct)
-    missing, _ = compare(ours, theirs, time_shift(ours, theirs))
-    return len(missing) < len(theirs)
+    ours = timeline(inc.days, direct)
+    theirs = timeline(copy.days, direct)
+    shift = time_shift(ours, theirs)
+    mine = {(t, side, text) for t, side, text, _ in ours}
+    return any((t + shift, side, text) in mine for t, side, text, _ in theirs)
 
 
 def missing_from(ours: list, theirs: list, shift: int) -> list:
@@ -1330,8 +1331,7 @@ class Run:
 
     def left_at_own_name(self, rel: Path, inc: ChatFile, index: dict) -> set:
         """The file at the chat's own name, when the exporter wrote the chat under that name with a
-        number added, left that file as it was, and that file holds a message the chat holds too,
-        in any form combine pairs (see shares_message).
+        number added, left that file as it was, and that file holds a message the chat holds too.
         The WhatsApp bridge numbers a chat when the file at its name is none of the chats it
         exports (it moves its own chats' files to their names before it writes). Such a file that
         shares an id or the phone number with the chat and holds one of its messages is an earlier
