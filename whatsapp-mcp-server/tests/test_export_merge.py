@@ -1418,6 +1418,43 @@ def test_a_message_line_edited_by_hand_loses_no_message(tmp_path):
             text = live
 
 
+def test_a_line_copying_the_files_layout_loses_no_message(tmp_path):
+    # Known limit: a line in the file's own layout that no exporter wrote (a message line, or a day
+    # heading over one, pasted into a message and then edited out by its sender, or typed by a member
+    # under a message) cannot be told from a message the export no longer holds: a member who removed
+    # a day heading by hand over a message later deleted for everyone leaves the same lines. So it
+    # stays a message, and the message it copies shows twice. No message of either copy is lost, an
+    # older file holding another text of a message is kept whole in the moved folder, and a second
+    # run changes nothing.
+    quoted = "**%s** Pat Example: a morning line from march" % clock(540)
+    days = {"2026-03-01": [(540, "Pat Example", "a morning line from march")],
+            "2026-12-01": [(1020, "Pat Example", "a line sent in december")],
+            "2026-12-10": [(600, "Pat Example", "a later line from december")]}
+    written = dict(days, **{"2026-12-15": [(600, "You", "a new line from tonight")]})
+    for n, (added, aside) in enumerate([("the same line as in march:\n" + quoted, True),  # a member's note
+                                        (quoted, True),  # a pasted message line
+                                        ("\n## 2026-12-02\n\n" + quoted, False)]):  # over a day heading
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, dict(days, **{
+            "2026-12-01": [(1020, "Pat Example", "a line sent in december\n" + added)]}))
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, written, ts=1797500000)})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert all("**%s** %s: %s\n" % (clock(m), who, words) in live
+                       for msgs in written.values() for m, who, words in msgs)
+            assert "## 2026-03-01\n\n%s\n" % quoted in live
+            assert "## 2026-12-02\n\n%s\n" % quoted in live and live.count(quoted + "\n") == 2
+            assert moved(vault) == (["Pat Example.md"] if aside else [])
+            assert text in (None, live)
+            text = live
+        if aside:
+            kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+            assert kept.read_text(encoding="utf-8") == old
+
+
 def test_a_file_whose_frontmatter_is_indented_as_a_whole_is_left_as_it_is(tmp_path):
     # Known limit: YAML reads a frontmatter indented as a whole as the file's own keys, but no
     # exporter writes one, and the merge reads a chat's ids from unindented lines only, as the
