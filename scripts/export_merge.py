@@ -1315,6 +1315,30 @@ class Run:
         self.replace(stage_text(dst, None, src), dst, keep_old=False)
         self.stats["updated" if existed else "new"] += 1
 
+    def left_at_own_name(self, rel: Path, inc: ChatFile, index: dict) -> set:
+        """The file at the chat's own name, when the exporter wrote the chat under that name with a
+        number added and left that file as it was. The WhatsApp bridge numbers a chat when the file
+        at its name is none of the chats it exports (it moves its own chats' files to their names
+        before it writes), so that file, when it shares an id or the phone number with the chat, is
+        an earlier copy of it: one keyed by an id the database does not know as this chat's, as
+        after a re-pair that knows the person by phone number only. The bridge leaves a chat's file
+        where it is when another file has that chat's name already, so a file holding a chat id
+        that another vault file holds, one that is no copy of this chat, may be an older copy of
+        that other chat: it is left alone."""
+        plain = numbered_from(rel.stem)
+        if not plain or name_words(plain) != name_words(inc.display()):
+            return set()
+        at = rel.with_name(plain + rel.suffix)
+        v, s = self.vault / at, self.scratch / at
+        if not (v.is_file() and s.is_file() and filecmp.cmp(v, s, shallow=False)):
+            return set()
+        own, found = path_key(self.vault / rel), path_key(v)
+        ids = next((i[1] for p, i in index.items() if path_key(p) == found), frozenset())
+        for p, ident in index.items():
+            if path_key(p) not in (own, found) and ident[1] & ids and not copy_strength(ident, inc.identity):
+                return set()
+        return {found}
+
     def at_own_path(self, src: Path, rel: Path, inc) -> None:
         """No combining: the export lands at its own path when that path is free or holds fewer
         messages (a copy of the file there goes to the moved folder first); otherwise the vault
@@ -1465,11 +1489,11 @@ class Run:
         for n, (src, rel, inc, _) in enumerate(plans):
             if inc is None or inc.identity is None:
                 continue
-            own = path_key(self.vault / rel)
+            own = {path_key(self.vault / rel)} | self.left_at_own_name(rel, inc, index)
             for p, ident in index.items():
                 strength = copy_strength(ident, inc.identity)
-                if not strength and path_key(p) == own and shares_id(ident, inc.identity):
-                    strength = 1  # the file the exporter took for this chat, under an alias too
+                if not strength and path_key(p) in own and shares_id(ident, inc.identity):
+                    strength = 1  # the file the exporter took for this chat, or left at its name
                 if strength:
                     claims[p].append((strength, n))
         for p, found in claims.items():

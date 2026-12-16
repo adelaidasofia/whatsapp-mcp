@@ -2304,10 +2304,10 @@ def test_a_copy_at_the_chats_own_name_keeps_the_exports_name_for_it(tmp_path):
             before = text
 
 
-def test_a_copy_in_another_folder_never_takes_the_chat_there(tmp_path):
-    # A member keeps an older copy of the chat in a folder of their own. The chat stays in the
-    # folder the exporter writes to, under the export's name or a copy's there; the other
-    # folder's copy joins it. When the plain name there is another person's file, the chat keeps
+def test_a_copy_at_the_chats_own_name_in_another_folder_never_takes_the_chat_there(tmp_path):
+    # A member keeps an older copy of the chat, under the chat's own name, in a folder of their
+    # own. The chat stays in the folder the exporter writes to, under the export's name or a copy's
+    # there; the other folder's copy joins it. When the plain name there is another person's file, the chat keeps
     # the number the exporter gave it.
     other = chat("Pat Example", "15555550199@s.whatsapp.net", {"2026-11-01": [(600, "Pat Example", "the other person")]},
                  phone="15555550199", ts=1797000000)
@@ -2407,3 +2407,53 @@ def test_two_chats_of_one_person_numbered_apart_keep_their_own_files(tmp_path):
         text = (vault / "Pat Example.md").read_text(encoding="utf-8")
         assert before in (None, text)
         before = text
+
+
+def test_an_earlier_copy_the_bridge_numbered_the_chat_away_from_is_the_chats(tmp_path):
+    # After a re-pair the bridge's database may know a person by their phone number only, while
+    # the file at their name is keyed by their LID (with the number, or the number's JID among its
+    # aliases); or an older exporter keyed that file by the number while the database knows the
+    # LID. The bridge then writes the chat under the name with the number added and leaves that
+    # file as it was. It is the chat's: the chat stays at its name with every message once and
+    # nothing moved aside, also when the bridge's next runs write the chat there.
+    old = dict(OLD_DAY, **MARCH_DAY)
+    new = dict(MARCH_DAY, **DECEMBER_DAY)
+    for n, (before, after) in enumerate([
+            (chat("Pat Example", LID, old, ts=1795000000), chat("Pat Example", PN, new, ts=1797500000)),
+            (chat("Pat Example", LID, old, aliases=[PN], ts=1795000000), chat("Pat Example", PN, new, ts=1797500000)),
+            (chat("Pat Example", PN, old, ts=1795000000), chat("Pat Example", LID, new, ts=1797500000)),
+            (chat("…", LID, old, ts=1795000000), chat("Pat Example", PN, new, ts=1797500000))]):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(before.encode("utf-8"))
+        text = None
+        for name in ("Pat Example (+%s).md" % PHONE, "Pat Example.md", "Pat Example.md"):
+            export(vault, scratch, {name: after})
+
+            assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+            assert sorted((who, t) for *_, who, t in messages(vault / "Pat Example.md")) == [
+                ("Pat Example", "a line from december"), ("Pat Example", "a line from june 2025"),
+                ("Pat Example", "a line from march")]
+            assert 'contact: "Pat Example"' in (vault / "Pat Example.md").read_text(encoding="utf-8").split("\n")
+            assert text in (None, (vault / "Pat Example.md").read_text(encoding="utf-8"))
+            text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+
+
+def test_an_older_copy_of_another_chat_at_the_name_is_never_taken_in(tmp_path):
+    # A person's LID chat and phone-number chat, not linked, carry the same name and phone, so the
+    # bridge adds each one's id to the name. The LID chat's file has its numbered name already and
+    # an older copy of it sits at the plain name: the bridge leaves both where they are. When the
+    # phone-number chat gets a message, neither file of the LID chat is taken into it.
+    vault, scratch = folders(tmp_path)
+    lid_name, pn_name = "Pat Example (%s).md" % LID, "Pat Example (%s).md" % PN
+    stale = chat("Pat Example", LID, dict(OLD_DAY), ts=1794000000)
+    live = chat("Pat Example", LID, dict(OLD_DAY, **MARCH_DAY), ts=1796000000)
+    (vault / "Pat Example.md").write_bytes(stale.encode("utf-8"))
+    (vault / lid_name).write_bytes(live.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-12-15": [(600, "Pat Example", "a phone line")]}, ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {pn_name: new})
+
+        assert names(vault) == sorted([lid_name, pn_name, "Pat Example.md"]) and moved(vault) == []
+        assert [t for *_, t in messages(vault / pn_name)] == ["a phone line"]
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == stale
+        assert (vault / lid_name).read_text(encoding="utf-8") == live
