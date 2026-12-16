@@ -640,7 +640,9 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
             if not used[i]:
                 index[(t, side)].append(i)
         rest = []
-        for j in left:
+        # A copy's marker is like any line of ours (see likeness), so it pairs only with what its
+        # other lines of that minute leave.
+        for j in sorted(left, key=lambda j: is_placeholder(theirs[j][3])):
             t, side, text, m = theirs[j]
             scored = [(likeness(ours[i][3], m), i)
                       for i in index.get((t + shift + offset, side), ()) if not used[i]]
@@ -651,7 +653,7 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
             hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
             used[hit] = True
             pairs.append((ours[hit][3], m))
-        left = rest
+        left = sorted(rest)
 
     exact(lambda t, s, x: (t, s, x))
     exact(lambda t, s, x: (t, x))
@@ -675,15 +677,16 @@ def likeness(a, b) -> float:
     under it, is the same message too (a note written under it). The copy's marker for a message
     the bridge could not read (see is_placeholder) is any message of ours, the least alike: the
     bridge turns that marker into the message once it decrypts or a history sync decodes it, and
-    never a message into a marker. So a marker of ours is only itself."""
+    never a message into a marker. So a marker of ours is only itself, or itself with a note typed
+    under it."""
     x, y = _text(a), _text(b)
-    if x != y and is_placeholder(b):
-        return 0.01
-    if x != y and is_placeholder(a):
-        return 0.0
     head = match_text(a[2][0])
     first = (bool(head) and len(a[2]) != len(b[2]) and head == match_text(b[2][0])
              and head in (x, y))
+    if not first and x != y and is_placeholder(b):
+        return 0.01
+    if not first and x != y and is_placeholder(a):
+        return 0.0
     if not (first or alike(x, y)):
         return 0.0
     return max(difflib.SequenceMatcher(None, x, y, autojunk=False).ratio(), 0.01)

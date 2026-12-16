@@ -1249,3 +1249,48 @@ def test_a_vault_file_with_a_byte_order_mark_is_read_as_a_copy(tmp_path):
             assert names(vault) == ["Pat Example.md"]
             assert [t for *_, t in messages(vault / "Pat Example.md")] == ["may", "november"]
             assert moved(vault) == ([] if at == "Pat Example.md" else [at])
+
+
+MARKERS = ["[Undecryptable message: unavailable]", "[Unsupported message: pollCreationMessageV3]"]
+
+
+def test_a_copys_marker_pairs_only_with_what_its_other_lines_leave(tmp_path):
+    # The marker's own message was deleted for everyone, so the newest export lacks it; the line
+    # after it in that minute is there in a newer version (an edit, or without a note under it).
+    done = chr(0x2705)
+    for n, (unread, (before, after)) in enumerate(
+            (u, pair) for u in MARKERS for pair in [
+                ("I will come to the potluck", "I will not come to the potluck"),
+                ("Book the tasting menu for Friday\n" + done, "Book the tasting menu for Friday")]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", unread),
+                                                      (900, "Pat Example", before)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", after)],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", after, unread, "december"]
+            assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
+
+
+def test_a_note_typed_under_a_marker_keeps_the_marker_once(tmp_path):
+    for n, unread in enumerate(MARKERS):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"),
+                                                      (900, "Pat Example", unread + "\nask Pat again")]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", unread)],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", unread, "december"]
+            assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
