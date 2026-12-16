@@ -720,6 +720,33 @@ def test_two_short_replies_sent_the_same_minute_are_both_kept(tmp_path):
     assert sorted(t for *_, t in messages(vault / "Pat Example.md")) == [
         "Hola", "Holi", "a message both hold"]
 
+
+def test_an_edit_the_merge_cannot_pair_keeps_both_texts_and_the_older_file(tmp_path):
+    # Known limit: two lines of one minute and side pair only when alike, so a sender's edit of a
+    # short text, or one that changed most of it, cannot be told from two messages (one later deleted
+    # for everyone): the text before the edit stays beside the newest one. The file the result
+    # replaces is kept whole in the moved folder, no message is lost, and a second run changes nothing.
+    shared = (540, "You", "a message both hold")
+    for n, (before, after) in enumerate([("docks?", "the old docks at noon"),
+                                         ("we meet at the old docks", "change of plans, call me first")]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", before)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", after)],
+                                       "2026-12-15": [(600, "You", "a new line from tonight")]}, ts=1797500000)
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert "**%s** Pat Example: %s\n" % (clock(1020), before) in live
+            assert "**%s** Pat Example: %s\n" % (clock(1020), after) in live
+            assert moved(vault) == ["Pat Example.md"]
+            kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+            assert kept.read_text(encoding="utf-8") == old
+            assert text in (None, live)
+            text = live
+
 def test_another_chats_file_at_the_exports_path_is_moved_aside_never_overwritten(tmp_path):
     vault, scratch = folders(tmp_path)
     # The vault's Pat Example.md belongs to another chat (an old id nothing links to this number),
@@ -1378,6 +1405,66 @@ def test_a_first_day_pasting_its_heading_before_a_message_sent_twice_loses_no_me
         text = live
 
 
+def test_a_first_day_pasting_its_heading_before_a_message_alike_its_first_line_loses_no_message(tmp_path):
+    # Known limit, as above, where the message the same side sends in the paste's minute is alike
+    # the pasting message's first line without being the same (words added, most of it the same,
+    # an attachment of the same kind), also once the sender deleted the pasting message for
+    # everyone. Lines can show twice; every line of the vault's file is still in the chat's file,
+    # and a second run changes nothing.
+    first = (1020, "Pat Example", "a line from the first day")
+    pasted = "\n\n## 2026-03-01\n\n**%s** Pat Example: a line from the first day" % clock(1020)
+    tonight = {"2026-12-15": [(600, "You", "a new line from tonight"), (660, "You", "a second new line")]}
+    for n, (head, again) in enumerate([("here is what you said:", "here is what you said: and the rest"),
+                                       ("here is what you said:", "here is what she said:"),
+                                       ("[Image] here is what you said:", "[Image]")]):
+        paste, later = (1140, "You", head + pasted), (1140, "You", again)
+        old = chat("Pat Example", PN, {"2026-03-01": [first, paste, later]})
+        for kept in (True, False):
+            vault, scratch = folders(tmp_path / str(n) / str(kept))
+            (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+            new = chat("Pat Example", PN, dict({"2026-03-01": [first, paste, later] if kept else [first, later]},
+                                               **tonight), ts=1797500000)
+            text = None
+            for _ in range(2):
+                export(vault, scratch, {"Pat Example.md": new})
+
+                live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+                body = old.split("# WhatsApp: Pat Example\n", 1)[1]
+                assert set(body.split("\n")) <= set(live.split("\n"))  # no line of the vault's file is lost
+                assert live.count("a new line from tonight") == 1 and live.count("a second new line") == 1
+                assert text in (None, live)
+                text = live
+
+
+def test_an_older_copy_under_another_name_read_as_a_note_stays_whole_where_it_is(tmp_path):
+    # Known limit: an older copy of the chat under another name, whose first day pastes its own
+    # heading before a message alike the pasting message's first line in that minute, reads as a
+    # copy with a note above its first day. The merge leaves it where it is, whole, so the chat shows
+    # in two files; the chat's file holds every message, and a second run changes nothing.
+    first = (1020, "Pat Example", "a line from the first day")
+    paste = (1140, "You", "here is what you said:\n\n## 2026-03-01\n\n**%s** Pat Example: a line from the first day"
+             % clock(1020))
+    days = {"2026-03-01": [first, paste, (1140, "You", "here is what you said:")]}
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat", PN, days)
+    (vault / "Pat.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, dict(days, **{"2026-12-15": [(600, "You", "a new line from tonight")]}),
+               ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert (vault / "Pat.md").read_text(encoding="utf-8") == old  # left where it is, whole
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        for line in ("**%s** Pat Example: a line from the first day\n" % clock(1020),
+                     "**%s** You: here is what you said:\n" % clock(1140),
+                     "**%s** You: a new line from tonight\n" % clock(600)):
+            assert line in live
+        assert names(vault) == ["Pat Example.md", "Pat.md"] and moved(vault) == []
+        assert text in (None, live)
+        text = live
+
+
 def test_a_note_quoting_a_message_with_its_day_heading_doubles_no_message(tmp_path):
     # A member's note above the first day can quote a message as the file shows it, its day heading
     # included. An exporter writes each day once and in order, so a dated line no earlier than the
@@ -1515,6 +1602,35 @@ def test_a_note_whose_quote_a_member_retimed_is_kept_in_the_moved_folder(tmp_pat
         live = (vault / "Pat Example.md").read_text(encoding="utf-8")
         assert "**%s** Pat Example: a line from march\n" % clock(1020) in live
         assert "**%s** Pat Example: a line from march\n" % clock(960) in live
+        assert "Key moment:" in live and "a new line from tonight" in live
+        assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
+        assert text in (None, live)
+        text = live
+
+
+def test_a_note_quoting_a_message_in_other_words_is_kept_in_the_moved_folder(tmp_path):
+    # Known limit: a note above the first day quoting a message with its heading, in words not
+    # alike the message's, quotes no message of that day. Its heading then reads as the first day
+    # and the quote as a message of it, beside the message it quotes. The file it replaces is kept
+    # whole in the moved folder, so the note as written is never lost; no message is lost, and a
+    # second run changes nothing.
+    march = (1020, "Pat Example", "a line from march")
+    note = "Key moment:\n\n## 2026-03-01\n\n**%s** Pat Example: we moved the dinner\n\n" % clock(1020)
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, {"2026-03-01": [march]})
+    old = old.replace("# WhatsApp: Pat Example\n\n", "# WhatsApp: Pat Example\n\n" + note)
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-03-01": [march], "2026-12-15": [(600, "You", "a new line from tonight")]},
+               ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert "**%s** Pat Example: a line from march\n" % clock(1020) in live
+        assert "**%s** Pat Example: we moved the dinner\n" % clock(1020) in live
         assert "Key moment:" in live and "a new line from tonight" in live
         assert moved(vault) == ["Pat Example.md"]
         kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))

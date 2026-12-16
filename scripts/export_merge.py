@@ -410,6 +410,7 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
     around it.
     """
     first, last = bounds or (None, None)
+    said = {}  # the texts of each quoted day's message lines, by time and side, read once
 
     def quoting(i: int, j: int) -> bool:  # see above: the lines from line i up to line j quote days
         days = {}  # each date's first dated line in that layout from line j on, and the next one
@@ -425,10 +426,16 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
             q = message_line(line)
             if q is None:
                 continue
-            n, end = days.get(date, (0, 0))
-            if not any(m is not None and m[0] == q[0] and (m[1] == "You") == (q[1] == "You")
-                       and alike(match_text(m[3]), match_text(q[3]))
-                       for m in map(message_line, lines[n + 1:end])):
+            span = days.get(date)
+            if span is None:
+                return False
+            if span not in said:
+                said[span] = defaultdict(list)
+                for m in map(message_line, lines[span[0] + 1:span[1]]):
+                    if m is not None:
+                        said[span][(m[0], m[1] == "You")].append(match_text(m[3]))
+            text = match_text(q[3])
+            if not any(alike(x, text) for x in said[span].get((q[0], q[1] == "You"), ())):
                 return False
         return True
 
@@ -805,7 +812,7 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
     return compare(ours, theirs, shift)[0]
 
 
-def compare(ours: list, theirs: list, shift: int, used: list = None) -> tuple:
+def compare(ours: list, theirs: list, shift: int, used: list = None, beside: list = None) -> tuple:
     """(the copy's messages we do not hold, [(our message, the copy's)] for the ones paired by minute
     rather than by text). A message we hold may have been written again (cleaned, edited, a
     transcript or note added), or by a clock an hour or a day off the rest of the copy's
@@ -821,7 +828,8 @@ def compare(ours: list, theirs: list, shift: int, used: list = None) -> tuple:
     lines under that label pair across those two labels than under their own, and none with a third.
     Two different messages are never one: a line that only repeats at another time, or only shares
     a minute and sender, is kept. used: which of our lines a pairing took, shared with a later
-    comparison (see combine)."""
+    comparison (see combine). beside, if given, gets our lines sent the same minute by the same side
+    as a copy's line left unpaired (other than a marker), as the last step compares them."""
     used = [False] * len(ours) if used is None else used
     left = list(range(len(theirs)))
     pairs: list = []
@@ -929,6 +937,16 @@ def compare(ours: list, theirs: list, shift: int, used: list = None) -> tuple:
         day[theirs[j][0] // 1440][offset] += 1
     same_minute(lambda j: sorted([0] + offsets, key=lambda o: -day[theirs[j][0] // 1440][o])
                 if marker_line(theirs[j][3]) else (), markers=True)
+    if beside is not None:
+        index = defaultdict(list)
+        for i, (t, side, _, _) in enumerate(ours):
+            index[(t, side)].append(i)
+        for j in left:
+            t, side, _, m = theirs[j]
+            if not marker_line(m):
+                beside += [i for o in [0] + offsets
+                           for s in ((side, alias[side]) if side in alias else (side,))
+                           for i in index.get((t + shift + o, s), ())]
     return [theirs[j] for j in left], pairs
 
 
@@ -1254,9 +1272,10 @@ def _extra_lines(fm: str, have: set, owned: set) -> list:
 
 
 def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None):
-    """(text, messages added, whether its note got backslashes): the incoming export plus every
-    message of the copies it lacks, under name_file's name. pre_from, the copy the result replaces,
-    keeps what it holds above its first day (a note the member wrote under the heading)."""
+    """(text, messages added, whether its note got backslashes, whether a message may show under two
+    texts): the incoming export plus every message of the copies it lacks, under name_file's name.
+    pre_from, the copy the result replaces, keeps what it holds above its first day (a note the
+    member wrote under the heading)."""
     _, days, final = incoming.layout
     pre = list((pre_from or incoming).pre)
     by_date = {date: [[m[0], m[1], list(m[2]), list(m[3]), m[4]] for m in msgs]
@@ -1268,6 +1287,12 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
 
     ours = flat()
     added = 0
+    # A copy's message added beside one of ours that pairs with nothing either, sent the same minute
+    # by the same side (as compare pairs a message's versions), may be one message under two texts:
+    # an edit that changed most of it, or a short text ("thx" to "thanks"), which the merge cannot
+    # tell from two messages (one deleted for everyone), so both stay. A message the bridge could
+    # not read (see marker_line) is no other version of a message.
+    doubled = False
     label = name_file.display()
     # The other person's lines may carry the chat's name only where it reads back as a sender: the
     # exporters write "sender: text", so a name holding ": " would move part of itself into the text.
@@ -1275,14 +1300,15 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     for c in copies:
         theirs = timeline(c.days, direct)
         shift = time_shift(ours, theirs)
-        used = [False] * len(ours)
-        missing, pairs = compare(ours, theirs, shift, used)
+        used, beside = [False] * len(ours), []
+        missing, pairs = compare(ours, theirs, shift, used, beside)
         # A message a read took as a line of another's text (see hidden_messages) comes back as a
         # message, unless one of ours the copy's other lines left unpaired is that message on the
         # day it goes on.
         hidden = hidden_messages(pairs, c.days, direct)
         if hidden:
-            missing += compare(ours, hidden, shift, used)[0]
+            missing += compare(ours, hidden, shift, used, beside)[0]
+        doubled = doubled or any(not used[i] and not marker_line(ours[i][3]) for i in beside)
         # Days only this copy holds come back in its own order, as it holds them, where the result
         # reads that order back. A direct chat's file is read in time order (see out_of_order), so
         # the days of a copy read without it (the old exporter's, see direct) go in by time.
@@ -1385,7 +1411,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
         if reads_back(marked):
             pre, escaped = marked, True
     text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final, escape=True)
-    return text, added, escaped
+    return text, added, escaped, doubled
 
 
 # --- vault moves ----------------------------------------------------------------------------
@@ -1674,20 +1700,21 @@ class Run:
         order = sorted(copies + [c for c in kept_apart + [replaced] if c is not None and c.days],
                        key=lambda c: (tuple(-v for v in c.recency()), not same_path(c.path, target),
                                       c.layout is None, -c.count(), c.path.name))
-        text, added, escaped = combine(inc, order, label_file, pre_from)
+        text, added, escaped, doubled = combine(inc, order, label_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the
         # target path keeps a copy in the moved folder unless the result holds all of it: another
         # chat's file, one that does not read back exactly, one with a fuller version of a
         # message (a note typed under it, or its text before an edit), one whose first day's
         # heading is also a line of a message (a note above it that may have been read as that
-        # day), or one whose note the result writes with a backslash (see combine).
+        # day), one whose note the result writes with a backslash, or one holding a message the
+        # result may show under two texts (see combine).
         staged = self.stage(target, text)
         if staged is not None:
             self.replace(staged, target, keep_old=replaced is not None or (
                 same_path(target, dst) and dst.exists() and not dst_is_copy) or (
                 pre_from is not None and (holds_more(pre_from, text, inc.direct())
-                                          or pre_from.heads_twice() or escaped)))
+                                          or pre_from.heads_twice() or escaped or doubled)))
         else:
             self.taken.add(path_key(target))
         # The result now holds every message of the other copies, so a copy that fails to move
