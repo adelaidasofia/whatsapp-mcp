@@ -169,10 +169,11 @@ def yaml_scalar(value: str, style: str) -> str:
 
 
 def parse_fields(fm: str) -> dict:
-    """Top-level scalar and list fields of a simple YAML frontmatter block."""
+    """Top-level scalar and list fields of a simple YAML frontmatter block. Only a newline ends a
+    line: a name may hold another line break character (U+2028, U+0085)."""
     out: dict = {}
     key = None
-    for line in fm.splitlines():
+    for line in fm.split("\n"):
         m = re.match(r"^([A-Za-z_][\w-]*):\s*(.*)$", line)
         if m:
             key, val = m.group(1), m.group(2).strip()
@@ -310,13 +311,22 @@ def message_line(line: str):
     return (_minute(m.group(1), m.group(2), m.group(3)), sender, sep, text) if sep else None
 
 
-def parse_body(body: str, quotes: bool = False):
+def out_of_order(ml, msg, ordered: bool) -> bool:
+    """A message line that is text of the message above it. The exporters list each day's messages
+    in time order, so in a direct chat (`ordered`) a line more than an hour earlier than the
+    message above it is text: an agenda's `**10:00 AM** Panel: ...` pasted into an evening
+    message. The hour is a clock turned back for daylight saving. A group chat's file that an
+    older merge wrote is not in time order, so there the time tells nothing."""
+    return ordered and msg is not None and ml[0] < msg[0] - 60
+
+
+def parse_body(body: str, quotes: bool = False, ordered: bool = False):
     """(lines before the first day, [(date, [message, ...])], ends with a blank line) or None.
 
     The exporters write `## YYYY-MM-DD`, a blank line, then one `**HH:MM AM** Sender: text` per
     message (text may run over several lines), and a blank line between days. A message with no
     text may end at its colon (`**HH:MM AM** Sender:`); a line that only looks like a message
-    line is text (see message_line). The iMessage exporter (`quotes`) writes
+    line is text (see message_line and out_of_order). The iMessage exporter (`quotes`) writes
     the quote of the message a reply answers as one `> Sender: text` line right before the reply,
     so that line belongs to the reply, not to the message above it; lines a day's first message follows
     are its own in any file. A message is [minute of the day, sender, [text lines], [lines
@@ -351,7 +361,7 @@ def parse_body(body: str, quotes: bool = False):
             days.append((d.group(1), cur))
             continue
         ml = message_line(line) if cur is not None else None
-        if ml:
+        if ml and not out_of_order(ml, msg, ordered):
             minute, sender, sep, text = ml
             if quotes and msg is not None and len(msg[2]) > 1 and QUOTE.match(msg[2][-1]):
                 lead = [msg[2].pop()]
@@ -371,7 +381,7 @@ def parse_body(body: str, quotes: bool = False):
     return pre, days, final
 
 
-def read_days(body: str):
+def read_days(body: str, ordered: bool = False):
     """(lines before the first day, [(date, [message, ...])]) read without the layout's rules
     (blank lines, days in order), or None when no day holds a message: what a file that does not
     read back exactly holds, to combine into another file, never to rebuild it from. The lines
@@ -390,7 +400,7 @@ def read_days(body: str):
             date, msg = d.group(1), None
             continue
         ml = message_line(line) if date else None
-        if ml:
+        if ml and not out_of_order(ml, msg, ordered):
             minute, sender, sep, text = ml
             msg = [minute, sender, [text], [], sep]
             days.setdefault(date, []).append(msg)
@@ -424,6 +434,13 @@ def render_body(pre: list, days: list, final: bool) -> str:
     return "\n".join(out)
 
 
+def _legacy_line(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", errors="replace")
+
+
 class ChatFile:
     """A chat file read for merging. `layout` is its parsed body, or None when the body does not
     read back exactly (such a file is never rebuilt from a parse)."""
@@ -439,11 +456,13 @@ class ChatFile:
         self.loose = None  # (lines before the first day, days) of a body that does not read back
         if m:
             body = text[m.end():]
-            layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat") if exact else None
+            ordered = self.direct()
+            layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat",
+                                ordered=ordered) if exact else None
             if layout is not None and render_body(*layout) == body:
                 self.layout = layout
             else:
-                self.loose = read_days(body)  # read leniently, a file that is not UTF-8 too
+                self.loose = read_days(body, ordered)  # read leniently, a file that is not UTF-8 too
 
     @property
     def days(self):
@@ -468,7 +487,10 @@ class ChatFile:
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            return cls(path, data.decode("utf-8", errors="replace"), exact=False)
+            # Saved by another program in an older encoding: each line that is not UTF-8 is read
+            # as Windows-1252, the usual one, so its accented messages still match the export's.
+            text = "\n".join(_legacy_line(line) for line in data.split(b"\n"))
+            return cls(path, text.replace("\r\n", "\n"), exact=False)
         return cls(path, text.replace("\r\n", "\n"))  # a file saved with Windows line endings
 
     def count(self) -> int:
@@ -647,10 +669,13 @@ def _text(message) -> str:
 def likeness(a, b) -> float:
     """How alike two messages sent the same minute by the same side are: 0 when they are two
     messages. One whose first line is the other's whole text, with lines added under it, is
-    the same message too (a note written under it). A message the bridge could not read is any
-    message, the least alike."""
+    the same message too (a note written under it). A message that did not decrypt is any
+    message, the least alike: it may still arrive with its text. One of a type the bridge cannot
+    read is only itself: the bridge keeps that marker for good."""
     x, y = _text(a), _text(b)
-    if x != y and (PLACEHOLDER.fullmatch(x) or PLACEHOLDER.fullmatch(y)):
+    if x != y and (UNSUPPORTED.fullmatch(x) or UNSUPPORTED.fullmatch(y)):
+        return 0.0
+    if x != y and (UNDECRYPTABLE.fullmatch(x) or UNDECRYPTABLE.fullmatch(y)):
         return 0.01
     head = match_text(a[2][0])
     first = (bool(head) and len(a[2]) != len(b[2]) and head == match_text(b[2][0])
@@ -661,29 +686,63 @@ def likeness(a, b) -> float:
 
 
 def holds_more(copy, text: str, direct: bool) -> bool:
-    """copy holds something text, which is to replace it, lacks: a message, or words of one (its
-    text before an edit, or a note typed under it)."""
+    """copy holds something text, which is to replace it, lacks: a message, or another version of
+    one (see other_version)."""
     result = ChatFile(copy.path, text)
     if result.layout is None or not copy.days:
         return False
     ours, theirs = timeline(result.layout[1], direct), timeline(copy.days, direct)
     missing, pairs = compare(ours, theirs, time_shift(ours, theirs))
-    return bool(missing) or any(words(copy_msg) - words(mine) for mine, copy_msg in pairs)
+    return bool(missing) or any(other_version(copy_msg, mine) for mine, copy_msg in pairs)
 
 
-PLACEHOLDER = re.compile(r"\[(?:Undecryptable message|Unsupported message|unsupported)(?::[^\]]*)?\]")
+def other_version(theirs, mine) -> bool:
+    """A copy's message holds text ours lacks: any other text (its text before an edit, a note
+    typed under it, even one emoji), unless it has no text of its own (a message the bridge could
+    not read) or ours only renders each of its lines anew (see renders). Spacing, blank lines and
+    invisible characters do not count."""
+    if _text(theirs) == _text(mine) or is_placeholder(theirs):
+        return False
+    old = [x for x in map(match_text, theirs[2]) if x]
+    new = [x for x in map(match_text, mine[2]) if x]
+    return len(old) != len(new) or not all(map(renders, old, new))
+
+
+VAULT_LINK = re.compile(r"!?\[\[Attachments/(?:[^\]/|]{8}-)?([^\]/|]*)\]\]")
+
+
+def renders(old: str, new: str) -> bool:
+    """new, a line of a newer export, shows all that old, the same line of an older one, shows:
+    the same text; an attachment line spelled as another exporter version spells it, or with a
+    transcript or caption added ("[document: a.pdf]" and "[document] [a.pdf]", "[Voice note]" and
+    "[Voice note] on my way"); or a file it named, linked or shown now that the exporter has
+    copied it into the vault ("[file: a.pdf]" and "[file: [[Attachments/1a2b3c4d-a.pdf]]]")."""
+    if old == new:
+        return True
+    unlinked = VAULT_LINK.sub(r"\1", new)
+    if old in (unlinked, "[file: %s]" % unlinked):
+        return True
+    if bracket_kind(old) and bracket_kind(old) == bracket_kind(new):
+        a, b = attachment_words(old), attachment_words(new)
+        return b[:len(a)] == a
+    return False
+
+
+def attachment_words(text: str) -> list:
+    """An attachment line's words, without the brackets and colons an exporter version spells it
+    with."""
+    return re.sub(r"[\[\]:]", " ", text).casefold().split()
+
+
+UNDECRYPTABLE = re.compile(r"\[Undecryptable message(?::[^\]]*)?\]")
+UNSUPPORTED = re.compile(r"\[(?:Unsupported message|unsupported)(?::[^\]]*)?\]")
 
 
 def is_placeholder(message) -> bool:
-    """A message the bridge could not read (`[Undecryptable message: <reason>]`): once it can, the
-    same message arrives with its text."""
-    return bool(PLACEHOLDER.fullmatch(_text(message)))
-
-
-def words(message) -> set:
-    """The words a message says, placeholders left out: what one version of it may say that
-    another does not. Spacing, punctuation and how an attachment is spelled do not count."""
-    return set(re.findall(r"[^\W_]+", PLACEHOLDER.sub(" ", _text(message)).casefold()))
+    """A message the bridge could not read: `[Undecryptable message: <reason>]` (once it decrypts,
+    the same message arrives with its text) or `[Unsupported message: <type>]`."""
+    t = _text(message)
+    return bool(UNDECRYPTABLE.fullmatch(t) or UNSUPPORTED.fullmatch(t))
 
 
 def alike(a: str, b: str) -> bool:
@@ -767,13 +826,16 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
             if is_placeholder(mine) and not is_placeholder(copy_msg):
                 mine[2] = list(copy_msg[2])  # a message the bridge could not read, as the copy has it
                 filled += 1
+        fresh = set()  # days only this copy holds: they come back in its own order, as it holds them
         for t, _, _, m in missing:
             t += shift
             date = datetime.date.fromordinal(t // 1440).isoformat()
             msg = [t % 1440, m[1], list(m[2]), list(m[3]), m[4]]
+            if date not in by_date:
+                fresh.add(date)
             msgs = by_date.setdefault(date, [])
             j = len(msgs)
-            while j > 0 and msgs[j - 1][0] > msg[0]:
+            while date not in fresh and j > 0 and msgs[j - 1][0] > msg[0]:
                 j -= 1
             msgs.insert(j, msg)
             added += 1

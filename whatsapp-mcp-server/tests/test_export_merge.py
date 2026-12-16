@@ -1007,7 +1007,7 @@ def test_a_vault_file_that_is_not_utf8_keeps_its_messages_in_the_chat(tmp_path):
         export(vault, scratch, {"Pat Example.md": new})
 
         assert [t for *_, t in messages(vault / "Pat Example.md")] == [
-            "history 1", "history 2", "history " + chr(0xFFFD) + "3", "history 4", "history 5",
+            "history 1", "history 2", "history " + chr(0xFF) + "3", "history 4", "history 5",
             "history 6", "december"]
         assert moved(vault) == ["Pat Example.md"]
     kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
@@ -1070,3 +1070,161 @@ def test_a_chat_that_shows_an_attachment_that_could_not_be_copied_waits_for_the_
     assert (vault / "Attachments" / "0A1B-video.mov").read_bytes() == big
     assert [t for *_, t in messages(vault / "Ana Example.md")] == [
         "earlier", "![[Attachments/0A1B-video.mov]]"]
+
+
+def test_an_edit_that_only_adds_words_or_a_note_of_one_emoji_keeps_the_text_before_it(tmp_path):
+    done = chr(0x2705)
+    for n, (before, after) in enumerate([
+            ("I will come to the potluck", "I will not come to the potluck"),
+            ("Book the tasting menu for 5", "Book the tasting menu for 5 or 6"),
+            ("Book the tasting menu for Friday\n" + done, "Book the tasting menu for Friday")]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", before)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", after)],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", after, "december"]
+            assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
+
+    # A transcript arriving under a voice note holds nothing the old line lacks: no copy.
+    vault, scratch = folders(tmp_path / "voice")
+    old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", "[Voice note]")]})
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    heard = "[Voice note] the train left on time"
+    new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", heard)],
+                                   "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+    export(vault, scratch, {"Pat Example.md": new})
+
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", heard, "december"]
+    assert moved(vault) == []
+
+
+def _day(text: str, date: str) -> str:
+    start = text.index("## " + date)
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end > 0 else None].strip("\n")
+
+
+def test_a_pasted_line_hours_before_its_message_is_text_in_a_direct_chat(tmp_path):
+    agenda = ("Agenda del viernes:\n**09:00 AM** Registro y desayuno\n**10:00 AM** Panel: El futuro de los "
+              "eventos\n**11:30 AM** Cierre")
+
+    def days(gap):
+        d = {"2026-07-0%d" % k: [(600 + k + gap, "Ana Example", "summer line %d" % k)] for k in range(1, 6)}
+        d["2026-07-10"] = [(1215 + gap, "Ana Example", agenda), (1220 + gap, "You", "Perfecto, gracias")]
+        return d
+
+    # Both copies hold the message; the vault's was written on a Mac an hour ahead, while the pasted
+    # times are text and read the same in both.
+    vault, scratch = folders(tmp_path / "both")
+    (vault / "Ana Example.md").write_bytes(chat("Ana Example", PN, days(60)).encode("utf-8"))
+    tonight = days(0)
+    tonight["2026-12-01"] = [(540, "You", "december")]
+    new = chat("Ana Example", PN, tonight, ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Ana Example.md": new})
+
+        text = (vault / "Ana Example.md").read_text(encoding="utf-8")
+        assert text.count("Panel: El futuro de los eventos") == 1 and text.count("Cierre") == 1
+        assert _day(text, "2026-07-10") == _day(new, "2026-07-10")
+
+    # Only the vault holds it: the day comes back as the vault holds it.
+    vault, scratch = folders(tmp_path / "vault")
+    (vault / "Ana Example.md").write_bytes(chat("Ana Example", PN, days(0)).encode("utf-8"))
+    held = _day((vault / "Ana Example.md").read_text(encoding="utf-8"), "2026-07-10")
+    new = chat("Ana Example", PN, {"2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Ana Example.md": new})
+
+        assert _day((vault / "Ana Example.md").read_text(encoding="utf-8"), "2026-07-10") == held
+        assert moved(vault) == []
+
+
+def test_a_day_only_the_vault_holds_comes_back_in_its_own_order(tmp_path):
+    vault, scratch = folders(tmp_path)
+    group = "120363000000000001@g.us"
+    agenda = "Agenda del viernes:\n**10:00 AM** Panel: El futuro de los eventos\n**11:30 AM** Cierre"
+    old = chat("Team Example", group, {
+        "2026-07-10": [(1215, "Ana Example", agenda), (1220, "Lee Sample", "Perfecto, gracias")],
+        "2026-11-01": [(600, "Ana Example", "november")]}, phone=None, chat_type="group")
+    (vault / "Team Example.md").write_bytes(old.encode("utf-8"))
+    held = _day(old, "2026-07-10")
+    new = chat("Team Example", group, {"2026-11-01": [(600, "Ana Example", "november")],
+                                       "2026-12-01": [(540, "You", "december")]},
+               phone=None, chat_type="group", ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Team Example.md": new})
+
+        text = (vault / "Team Example.md").read_text(encoding="utf-8")
+        assert _day(text, "2026-07-10") == held
+        assert "december" in text and moved(vault) == []
+
+
+def test_a_message_of_a_type_the_bridge_cannot_read_stands_in_for_no_other(tmp_path):
+    vault, scratch = folders(tmp_path)
+    unread = "[Unsupported message: pollCreationMessageV3]"
+    old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", "Te llamo luego")],
+                                   "2026-03-02": [(600, "Pat Example", unread)]})
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", unread)],
+                                   "2026-03-02": [(600, "Pat Example", unread)],
+                                   "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+            "hello", unread, "Te llamo luego", unread, "december"]
+        assert moved(vault) == []
+
+
+def test_a_vault_file_saved_as_latin1_doubles_no_accented_message(tmp_path):
+    vault, scratch = folders(tmp_path)
+    days = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "plan %d" % i)] for i in range(1, 4)}
+    said = ["¿Llegó el paquete?", "Sí", "Mañana pasamos por la cerámica"]
+    days["2026-03-05"] = [(900, "Pat Example", said[0]), (901, "You", said[1]), (902, "Pat Example", said[2])]
+    raw = chat("Pat Example", PN, days).encode("latin-1")
+    (vault / "Pat Example.md").write_bytes(raw)
+    new = chat("Pat Example", PN, dict(days, **{"2026-12-01": [(540, "You", "december")]}), ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+            "plan 1", "plan 2", "plan 3"] + said + ["december"]
+    kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+    assert kept.read_bytes() == raw
+
+
+def test_a_name_holding_a_line_separator_is_read_whole():
+    spec = importlib.util.spec_from_file_location("export_merge_under_test", SCRIPT)
+    em = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(em)
+    for brk in (chr(0x2028), chr(0x2029), chr(0x85)):
+        fm = 'contact: "Pat' + brk + 'Example"\nphone: "+15555550123"'
+        assert em.parse_fields(fm) == {"contact": "Pat" + brk + "Example", "phone": "+15555550123"}
+
+
+def test_a_file_the_exporter_copied_since_keeps_no_copy_and_a_lost_link_keeps_one(tmp_path):
+    plain, linked = "  [file: plan-2026.pdf]", "  [file: [[Attachments/1a2b3c4d-plan-2026.pdf]]]"
+    day = "## 2026-03-01\n\n**10:00 AM** Pat Example: the plan for friday\n%s\n**10:05 AM** You: ok"
+    for n, (before, after, kept) in enumerate([(plain, linked, []), (linked, plain, ["Pat Example.md"])]):
+        vault, scratch = imessage_folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(pat_imessage(2, day % before).encode("utf-8"))
+        new = pat_imessage(3, day % after + "\n\n## 2026-12-01\n\n**09:00 AM** You: december")
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert after + "\n" in (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert moved(vault) == kept
