@@ -106,16 +106,49 @@ def _scalar(v: str) -> str:
     """A YAML scalar's value: quotes removed, escapes undone."""
     v = v.strip()
     if len(v) >= 2 and v[0] == v[-1] == '"':
-        try:
-            out = json.loads(v)
-            if isinstance(out, str):
-                return out
-        except ValueError:
-            pass
-        return v[1:-1].replace('\\"', '"')  # the bridge escapes only the quote
+        out = _unescape(v[1:-1])
+        if out is not None:
+            return out
+        return v[1:-1].replace(BACKSLASH + '"', '"')  # the bridge escapes only the quote
     if len(v) >= 2 and v[0] == v[-1] == "'":
         return v[1:-1].replace("''", "'")
     return v
+
+
+BACKSLASH = chr(92)
+YAML_ESCAPES = {"0": chr(0), "a": chr(7), "b": chr(8), "t": chr(9), chr(9): chr(9), "n": chr(10),
+                "v": chr(11), "f": chr(12), "r": chr(13), "e": chr(27), " ": " ", '"': '"', "/": "/",
+                BACKSLASH: BACKSLASH, "N": chr(0x85), "_": chr(0xA0), "L": chr(0x2028),
+                "P": chr(0x2029)}
+HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
+HEX_DIGITS = set("0123456789abcdefABCDEF")
+
+
+def _unescape(s: str):
+    """The text of a double-quoted YAML string, its escapes undone (YAML's set, of which JSON's is
+    a part), or None when it holds one YAML does not know."""
+    out, i = [], 0
+    while i < len(s):
+        if s[i] != BACKSLASH:
+            out.append(s[i])
+            i += 1
+            continue
+        e = s[i + 1:i + 2]
+        if e in HEX_ESCAPES:
+            digits = s[i + 2:i + 2 + HEX_ESCAPES[e]]
+            if len(digits) != HEX_ESCAPES[e] or not set(digits) <= HEX_DIGITS:
+                return None
+            out.append(chr(int(digits, 16)))
+            i += 2 + len(digits)
+        elif e in YAML_ESCAPES:
+            out.append(YAML_ESCAPES[e])
+            i += 2
+        else:
+            return None
+    try:  # a JSON writer spells an emoji as two escaped halves
+        return "".join(out).encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeError:
+        return None
 
 
 def yaml_scalar(value: str, style: str) -> str:
@@ -264,12 +297,26 @@ def _clock(minute: int) -> str:
     return "%02d:%02d %s" % (h % 12 or 12, minute % 60, "AM" if h < 12 else "PM")
 
 
+def message_line(line: str):
+    """(minute, sender, separator, text) of a line the exporters write for a message, else None.
+    They write a two-digit hour from 01 to 12 and a sender, so a line that only looks like one (an
+    agenda's `**9:00 AM** Registro`, pasted into a message) is text."""
+    m = MESSAGE.fullmatch(line)
+    if not m or len(m.group(1)) != 2 or not 1 <= int(m.group(1)) <= 12 or int(m.group(2)) > 59:
+        return None
+    sender, sep, text = m.group(4).partition(": ")
+    if not sep and m.group(4).endswith(":"):
+        sender, sep = m.group(4)[:-1], ":"
+    return (_minute(m.group(1), m.group(2), m.group(3)), sender, sep, text) if sep else None
+
+
 def parse_body(body: str, quotes: bool = False):
     """(lines before the first day, [(date, [message, ...])], ends with a blank line) or None.
 
     The exporters write `## YYYY-MM-DD`, a blank line, then one `**HH:MM AM** Sender: text` per
     message (text may run over several lines), and a blank line between days. A message with no
-    text may end at its colon (`**HH:MM AM** Sender:`). The iMessage exporter (`quotes`) writes
+    text may end at its colon (`**HH:MM AM** Sender:`); a line that only looks like a message
+    line is text (see message_line). The iMessage exporter (`quotes`) writes
     the quote of the message a reply answers as one `> Sender: text` line right before the reply,
     so that line belongs to the reply, not to the message above it; lines a day's first message follows
     are its own in any file. A message is [minute of the day, sender, [text lines], [lines
@@ -303,16 +350,12 @@ def parse_body(body: str, quotes: bool = False):
             cur = []
             days.append((d.group(1), cur))
             continue
-        m = MESSAGE.fullmatch(line) if cur is not None else None
-        if m:
-            sender, sep, text = m.group(4).partition(": ")
-            if not sep and m.group(4).endswith(":"):
-                sender, sep = m.group(4)[:-1], ":"
-            if not sep or int(m.group(1)) > 12 or int(m.group(2)) > 59:
-                return None
+        ml = message_line(line) if cur is not None else None
+        if ml:
+            minute, sender, sep, text = ml
             if quotes and msg is not None and len(msg[2]) > 1 and QUOTE.match(msg[2][-1]):
                 lead = [msg[2].pop()]
-            msg = [_minute(m.group(1), m.group(2), m.group(3)), sender, [text], lead, sep]
+            msg = [minute, sender, [text], lead, sep]
             lead = []
             cur.append(msg)
             continue
@@ -346,15 +389,12 @@ def read_days(body: str):
         if d:
             date, msg = d.group(1), None
             continue
-        m = MESSAGE.fullmatch(line)
-        if m and date and int(m.group(1)) <= 12 and int(m.group(2)) <= 59:
-            sender, sep, text = m.group(4).partition(": ")
-            if not sep and m.group(4).endswith(":"):
-                sender, sep = m.group(4)[:-1], ":"
-            if sep:
-                msg = [_minute(m.group(1), m.group(2), m.group(3)), sender, [text], [], sep]
-                days.setdefault(date, []).append(msg)
-                continue
+        ml = message_line(line) if date else None
+        if ml:
+            minute, sender, sep, text = ml
+            msg = [minute, sender, [text], [], sep]
+            days.setdefault(date, []).append(msg)
+            continue
         if date is None:
             pre.append(line)
         elif msg is not None:
@@ -366,7 +406,7 @@ def read_days(body: str):
             while len(msg[2]) > 1 and not msg[2][-1].strip():
                 msg[2].pop()  # the blank line that closes a day
         msgs.sort(key=lambda m: m[0])
-    if any(MESSAGE.fullmatch(line) for line in pre):
+    if any(message_line(line) for line in pre):
         pre = None
     return pre, sorted(days.items())
 
@@ -397,13 +437,13 @@ class ChatFile:
         self.identity = identity_from_fields(self.fields)
         self.layout = None
         self.loose = None  # (lines before the first day, days) of a body that does not read back
-        if m and exact:
+        if m:
             body = text[m.end():]
-            layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat")
+            layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat") if exact else None
             if layout is not None and render_body(*layout) == body:
                 self.layout = layout
             else:
-                self.loose = read_days(body)
+                self.loose = read_days(body)  # read leniently, a file that is not UTF-8 too
 
     @property
     def days(self):
@@ -515,21 +555,20 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
 
 
 def compare(ours: list, theirs: list, shift: int) -> tuple:
-    """(the copy's messages we do not hold, [(our message, the copy's fuller version of it)]). A message we hold may have been written again
-    differently (a sender's name became known, a transcript arrived, the text was cleaned or
-    edited), or by a clock an hour or a day off the rest of the copy's (CLOCK_OFFSETS). In order,
-    a message is ours when we hold one with: the same minute, side and text; the same minute and
-    text; either of those at an hour or a day off, once the copy shares messages with us at its own
-    gap and that offset shows on two different lines on two different days, or on three lines of
-    12 or more characters that each copy holds once (a clock that disagrees does so all season, a
-    line that repeats by chance does not); the same minute and side and the most alike text. Two
+    """(the copy's messages we do not hold, [(our message, the copy's)] for the ones paired by minute
+    rather than by text). A message we hold may have been written again (cleaned, edited, a
+    transcript or note added), or by a clock an hour or a day off the rest of the copy's
+    (CLOCK_OFFSETS). In order, a message is ours when we hold one with: the same minute, side and
+    text; the same minute and text; either of those at an hour or a day off, once the copy shares
+    messages with us at its own gap and that offset shows on two different lines on two different
+    days, or on three lines of 12 or more characters that each copy holds once (a clock that
+    disagrees does so all season, a line that repeats by chance does not); the same minute and
+    side and the most alike text, first at the copy's own gap, then at each offset shown. Two
     different messages are never one: a line that only repeats at another time, or only shares a
-    minute and sender, is kept. A copy's version of a message we hold that says more (a note
-    typed under it, or its text before an edit) is reported: the result keeps the newest text, and
-    the file holding the other keeps a copy in the moved folder."""
+    minute and sender, is kept."""
     used = [False] * len(ours)
     left = list(range(len(theirs)))
-    fuller: list = []
+    pairs: list = []
 
     def exact(key, offset=0):
         nonlocal left
@@ -569,7 +608,7 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
         ranked = sorted(lines, key=lambda o: (-len(lines[o]), CLOCK_OFFSETS.index(o)))
         return [o for o in ranked if shown(o)]
 
-    def same_minute():
+    def same_minute(offset=0):
         nonlocal left
         index = defaultdict(list)
         for i, (t, side, text, _) in enumerate(ours):
@@ -578,25 +617,27 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
         rest = []
         for j in left:
             t, side, text, m = theirs[j]
-            scored = [(likeness(ours[i][3], m), i) for i in index.get((t + shift, side), ())
-                      if not used[i]]
+            scored = [(likeness(ours[i][3], m), i)
+                      for i in index.get((t + shift + offset, side), ()) if not used[i]]
             scored = [(score, i) for score, i in scored if score > 0]
             if not scored:
                 rest.append(j)
                 continue
             hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
             used[hit] = True
-            if says_more(m, ours[hit][3]):
-                fuller.append((ours[hit][3], m))
+            pairs.append((ours[hit][3], m))
         left = rest
 
     exact(lambda t, s, x: (t, s, x))
     exact(lambda t, s, x: (t, x))
-    for offset in clock_offsets():
+    offsets = clock_offsets()
+    for offset in offsets:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x), offset)
     same_minute()
-    return [theirs[j] for j in left], fuller
+    for offset in offsets:
+        same_minute(offset)
+    return [theirs[j] for j in left], pairs
 
 
 def _text(message) -> str:
@@ -606,8 +647,11 @@ def _text(message) -> str:
 def likeness(a, b) -> float:
     """How alike two messages sent the same minute by the same side are: 0 when they are two
     messages. One whose first line is the other's whole text, with lines added under it, is
-    the same message too (a note written under it)."""
+    the same message too (a note written under it). A message the bridge could not read is any
+    message, the least alike."""
     x, y = _text(a), _text(b)
+    if x != y and (PLACEHOLDER.fullmatch(x) or PLACEHOLDER.fullmatch(y)):
+        return 0.01
     head = match_text(a[2][0])
     first = (bool(head) and len(a[2]) != len(b[2]) and head == match_text(b[2][0])
              and head in (x, y))
@@ -617,18 +661,29 @@ def likeness(a, b) -> float:
 
 
 def holds_more(copy, text: str, direct: bool) -> bool:
-    """A message in copy says more than the same message in text, which is to replace it."""
+    """copy holds something text, which is to replace it, lacks: a message, or words of one (its
+    text before an edit, or a note typed under it)."""
     result = ChatFile(copy.path, text)
     if result.layout is None or not copy.days:
         return False
     ours, theirs = timeline(result.layout[1], direct), timeline(copy.days, direct)
-    return bool(compare(ours, theirs, time_shift(ours, theirs))[1])
+    missing, pairs = compare(ours, theirs, time_shift(ours, theirs))
+    return bool(missing) or any(words(copy_msg) - words(mine) for mine, copy_msg in pairs)
 
 
-def says_more(theirs, ours) -> bool:
-    """The copy's version of a message holds ours and more."""
-    x, y = _text(theirs), _text(ours)
-    return len(x) > len(y) and y in x
+PLACEHOLDER = re.compile(r"\[(?:Undecryptable message|Unsupported message|unsupported)(?::[^\]]*)?\]")
+
+
+def is_placeholder(message) -> bool:
+    """A message the bridge could not read (`[Undecryptable message: <reason>]`): once it can, the
+    same message arrives with its text."""
+    return bool(PLACEHOLDER.fullmatch(_text(message)))
+
+
+def words(message) -> set:
+    """The words a message says, placeholders left out: what one version of it may say that
+    another does not. Spacing, punctuation and how an attachment is spelled do not count."""
+    return set(re.findall(r"[^\W_]+", PLACEHOLDER.sub(" ", _text(message)).casefold()))
 
 
 def alike(a: str, b: str) -> bool:
@@ -706,7 +761,12 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     for c in copies:
         theirs = timeline(c.days, direct)
         shift = time_shift(ours, theirs)
-        missing = missing_from(ours, theirs, shift)
+        missing, pairs = compare(ours, theirs, shift)
+        filled = 0
+        for mine, copy_msg in pairs:
+            if is_placeholder(mine) and not is_placeholder(copy_msg):
+                mine[2] = list(copy_msg[2])  # a message the bridge could not read, as the copy has it
+                filled += 1
         for t, _, _, m in missing:
             t += shift
             date = datetime.date.fromordinal(t // 1440).isoformat()
@@ -717,7 +777,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
                 j -= 1
             msgs.insert(j, msg)
             added += 1
-        if missing:
+        if missing or filled:
             ours = flat()
 
     label = name_file.display()
@@ -969,15 +1029,16 @@ class Run:
         # A file at the target path that does not read back exactly is never rebuilt: a copy of
         # it goes to the moved folder, and the messages a lenient read finds in it are combined.
         replaced = next((c for c in unreadable if same_path(c.path, target)), None)
-        # A copy with a note above its first day is combined only into the file it is, so the
-        # note stays; elsewhere it is left where it is, like a copy that does not read back.
+        # A copy with a note above its first day, or one that does not read back exactly, stays
+        # where it is unless it is at the target path (so the note stays with it); its messages are
+        # combined all the same.
         kept_apart = [c for c in unreadable if c is not replaced] + [
             c for c in copies if not c.plain_pre() and not same_path(c.path, target)]
         copies = [c for c in copies if c.plain_pre() or same_path(c.path, target)]
         for c in kept_apart:
-            self.notes.append(f"left where it is (layout not read back exactly, or a note above its "
-                              f"first day): {c.path.relative_to(self.vault)}")
-        # The copy at the target path first, then the fullest ones.
+            self.notes.append(f"left where it is, its messages combined (layout not read back "
+                              f"exactly, or a note above its first day): {c.path.relative_to(self.vault)}")
+        # The copy at the target path first, then the fullest ones, then the ones kept apart.
         order = sorted(copies, key=lambda c: (not same_path(c.path, target), -c.count(), c.path.name))
         pre_from = next((c for c in copies if same_path(c.path, target)), None)
         if replaced is not None:
@@ -987,6 +1048,7 @@ class Run:
                 order = [replaced] + order
             if replaced.pre is not None:
                 pre_from = replaced
+        order += [c for c in kept_apart if c.days]
         text, added = combine(inc, order, name_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the
@@ -1059,16 +1121,26 @@ class Run:
                     plans[winners[0]][3].append(c)
 
         own_paths = {path_key(self.vault / rel) for _, rel, _, _ in plans}
-        for src, rel, inc, copies in plans:
+        # Attachments first. A chat that shows one that could not be copied waits for the next
+        # run: an exporter copies an attachment only while it writes a chat that changed.
+        failed = []
+        for src, rel, inc, copies in sorted(plans, key=lambda p: p[0].suffix == ".md"):
             try:
                 if src.suffix != ".md":
                     self.attachment(src, rel)
+                    continue
+                waits = [name for name in failed if inc is not None and name in inc.text]
+                if waits:
+                    self.errors.append(f"{rel}: not updated, so the next run copies its attachment "
+                                       f"again: {', '.join(waits)}")
                 elif inc is None or inc.identity is None:
                     self.at_own_path(src, rel, inc)
                 else:
                     self.chat(src, rel, inc, copies, own_paths)
             except OSError as e:  # one file's failure (a full disk) never stops the others
                 self.errors.append(f"{rel}: {e.__class__.__name__}: {e.strerror or e}")
+                if src.suffix != ".md":
+                    failed.append(rel.name)
 
         s = self.stats
         print(f"merge: {s['new']} new, {s['updated']} updated, {s['unchanged']} unchanged, "

@@ -576,7 +576,7 @@ def test_a_note_above_the_first_day_is_kept_and_never_holds_new_messages_back(tm
 
     text = (vault / "Pat Example.md").read_text(encoding="utf-8")
     assert note in text
-    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["january", "november"]
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["january", "february", "november"]
     assert (vault / "Pat Example (notes).md").read_text(encoding="utf-8") == other
     assert "left where it is" in out
 
@@ -880,3 +880,193 @@ def test_plain_new_file_and_attachment(tmp_path):
     assert (vault / "Pat Example.md").read_text(encoding="utf-8") == NEW_EXPORT
     assert (vault / "media" / "a.jpg").read_bytes() == b"first"  # keeps its first copy
     assert "1 new" in out
+
+
+def test_the_text_before_an_edit_is_kept_whole_and_a_new_spelling_keeps_no_copy(tmp_path):
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, {"2026-03-01": [(600, "Pat Example", "hello there"),
+                                                  (900, "Pat Example", "See you at 5 at the cafe")]})
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    edited = chat("Pat Example", PN, {"2026-03-01": [(600, "Pat Example", "hello there"),
+                                                     (900, "Pat Example", "See you at 6 at the cafe")],
+                                      "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+    lee = dict(jid="15555550177@s.whatsapp.net", phone="15555550177")
+    (vault / "Lee Sample.md").write_bytes(chat(
+        "Lee Sample", days={"2026-03-01": [(900, "Lee Sample", "[document: plan.pdf]")]}, **lee).encode("utf-8"))
+    respelled = chat("Lee Sample", days={"2026-03-01": [(900, "Lee Sample", "[document] [plan.pdf]")],
+                                         "2026-12-01": [(540, "You", "december")]}, ts=1797500000, **lee)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": edited, "Lee Sample.md": respelled})
+
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+            "hello there", "See you at 6 at the cafe", "december"]
+        assert [t for *_, t in messages(vault / "Lee Sample.md")] == ["[document] [plan.pdf]", "december"]
+        assert moved(vault) == ["Pat Example.md"]
+    kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+    assert kept.read_text(encoding="utf-8") == old
+
+
+def test_a_message_the_bridge_could_not_read_gives_way_to_its_text(tmp_path):
+    unread = "[Undecryptable message: unavailable]"
+    for n, (vault_text, export_text) in enumerate([
+            (unread, "[Voice note] on my way out the door"), (unread, "[Image: the blue door]"),
+            (unread, "hola, el tren salió a tiempo"), ("hola, el tren salió a tiempo", unread)]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", vault_text)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", export_text)],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+        read = export_text if vault_text == unread else vault_text
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", read, "december"]
+            assert moved(vault) == []
+
+
+def test_a_pasted_agenda_line_is_text_inside_its_message(tmp_path):
+    vault, scratch = folders(tmp_path)
+    history = {"2026-0%d-01" % i: [(600, "Pat Example", "history %d" % i)] for i in range(1, 7)}
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, history).encode("utf-8"))
+    agenda = "Agenda del viernes:\n**9:00 AM** Registro y desayuno\n**10:30 AM** Charla de apertura"
+    new = chat("Pat Example", PN, {"2026-12-01": [(540, "Pat Example", agenda), (545, "You", "perfecto")]},
+               ts=1797500000)
+
+    export(vault, scratch, {"Pat Example.md": new})
+
+    text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+    assert all("history %d" % i in text for i in range(1, 7))
+    assert agenda in text and "perfecto" in text
+    assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+
+
+def test_a_copy_an_hour_off_doubles_no_transcribed_or_noted_message(tmp_path):
+    vault, scratch = folders(tmp_path)
+
+    def days(gap, transcribed, noted):
+        d = {"2026-07-0%d" % k: [(600 + k + gap, "Pat Example", "summer line %d" % k)] for k in range(1, 6)}
+        d["2026-07-10"] = [(700 + gap, "Pat Example",
+                            "[Voice note] the train left on time" if transcribed else "[Voice note]")]
+        d["2026-07-11"] = [(700 + gap, "Pat Example",
+                            "Dinner at 8 at the usual place" + ("\nNote: she is vegetarian" if noted else ""))]
+        for k in range(1, 6):
+            d["2026-11-0%d" % k] = [(800 + k, "Pat Example", "winter line %d" % k)]
+        return d
+    # Written on a Mac an hour ahead in summer, before the voice note was transcribed and with a
+    # note typed under a message.
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, days(60, False, True)).encode("utf-8"))
+    tonight = days(0, True, False)
+    tonight["2026-12-01"] = [(600, "You", "december")]
+    new = chat("Pat Example", PN, tonight, ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        got = [t for *_, t in messages(vault / "Pat Example.md")]
+        assert len(got) == len(set(got)) == 13, got
+        assert "[Voice note] the train left on time" in got
+        assert moved(vault) == ["Pat Example.md"]  # the copy with the note, whole
+
+
+def test_a_copy_left_where_it_is_still_gives_the_chat_its_messages(tmp_path):
+    for variant in ("note", "layout"):
+        vault, scratch = folders(tmp_path / variant)
+        (vault / "Pat Example.md").write_bytes(
+            chat("Pat Example", PN, {"2026-02-01": [(600, "Pat Example", "feb")]}).encode("utf-8"))
+        lid = chat("Pat", LID, {"2025-0%d-01" % i: [(600, "Pat", "lid history %d" % i)] for i in range(1, 4)},
+                   aliases=[PN])
+        if variant == "note":
+            lid = lid.replace("# WhatsApp: Pat\n", "# WhatsApp: Pat\n\nMet at the conference\n", 1)
+        else:
+            lid = lid.replace("## 2025-01-01\n\n", "## 2025-01-01\n", 1)  # a blank line removed by hand
+        (vault / "Pat (lid).md").write_bytes(lid.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-02-01": [(600, "Pat Example", "feb")],
+                                       "2026-11-01": [(600, "Pat Example", "nov")]}, aliases=[LID], ts=1797500000)
+
+        for _ in range(2):
+            out = export(vault, scratch, {"Pat Example.md": new})
+
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+                "lid history 1", "lid history 2", "lid history 3", "feb", "nov"]
+            assert names(vault) == ["Pat (lid).md", "Pat Example.md"]
+            assert (vault / "Pat (lid).md").read_text(encoding="utf-8") == lid
+            assert moved(vault) == [] and "left where it is" in out
+
+
+def test_a_vault_file_that_is_not_utf8_keeps_its_messages_in_the_chat(tmp_path):
+    vault, scratch = folders(tmp_path)
+    history = {"2026-0%d-01" % i: [(600, "Pat Example", "history %d" % i)] for i in range(1, 7)}
+    raw = chat("Pat Example", PN, history).encode("utf-8").replace(
+        b"history 3", b"history " + bytes([0xFF]) + b"3")
+    (vault / "Pat Example.md").write_bytes(raw)
+    new = chat("Pat Example", PN, {"2026-12-01": [(540, "Pat Example", "december")]}, ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+            "history 1", "history 2", "history " + chr(0xFFFD) + "3", "history 4", "history 5",
+            "history 6", "december"]
+        assert moved(vault) == ["Pat Example.md"]
+    kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+    assert kept.read_bytes() == raw
+
+
+def test_a_name_another_yaml_writer_escaped_is_read_back_as_written():
+    yaml = pytest.importorskip("yaml")
+    spec = importlib.util.spec_from_file_location("export_merge_under_test", SCRIPT)
+    em = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(em)
+    flower, bs = chr(0x1F338), chr(92)
+    for name in ["Inés Ejemplo", "Pat" + chr(7) + flower, chr(0xFEFF) + "Pat " + flower,
+                 "Pat" + chr(0x85) + "Example", "Pat" + chr(27) + "x", "Pat" + chr(0xA0) + "Example" + chr(0),
+                 "Pat " + chr(0x2028) + flower, "Pat" + chr(0x9B) + bs + '"x"']:
+        for allow_unicode in (True, False):
+            line = yaml.safe_dump({"contact": name}, default_style='"', allow_unicode=allow_unicode,
+                                  width=1000).strip()
+            assert "\n" not in line and line.startswith('"contact": "'), line
+            assert em._scalar(line[len('"contact": '):]) == name, line
+    # A JSON writer spells an emoji as two escaped halves.
+    assert em._scalar('"Pat ' + bs + "ud83c" + bs + 'udf38"') == "Pat " + flower
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a file size limit")
+def test_a_chat_that_shows_an_attachment_that_could_not_be_copied_waits_for_the_next_run(tmp_path):
+    import resource
+    import signal
+
+    vault, scratch = folders(tmp_path)
+    old = chat("Ana Example", PN, {"2026-11-01": [(700, "You", "earlier")]})
+    (vault / "Ana Example.md").write_bytes(old.encode("utf-8"))
+    big = bytes(range(256)) * 1200  # 300 KB
+    shows = chat("Ana Example", PN, {"2026-11-01": [(700, "You", "earlier")],
+                                     "2026-11-02": [(700, "You", "![[Attachments/0A1B-video.mov]]")]},
+                 ts=1797500000)
+    zed = chat("Zed Example", "15555550199@s.whatsapp.net", {"2026-11-02": [(700, "You", "zed")]},
+               phone="15555550199")
+    written = {"Ana Example.md": shows, "Attachments/0A1B-video.mov": big, "Zed Example.md": zed}
+    shutil.copytree(vault, scratch)
+    for name, data in written.items():
+        (scratch / name).parent.mkdir(parents=True, exist_ok=True)
+        (scratch / name).write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+
+    def full_disk():  # a file stops growing at 100 KB, as on a full disk
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, 100_000))
+
+    r = subprocess.run([sys.executable, "-I", str(SCRIPT), str(vault), str(scratch)],
+                       capture_output=True, text=True, encoding="utf-8", preexec_fn=full_disk)
+
+    # The chat waits: an exporter copies an attachment only while it writes a chat that changed,
+    # so on the next run it writes the chat and its attachment again. Another chat lands now.
+    assert r.returncode == 1 and "Ana Example.md: not updated" in r.stdout, r.stdout + r.stderr
+    assert (vault / "Ana Example.md").read_text(encoding="utf-8") == old
+    assert [t for *_, t in messages(vault / "Zed Example.md")] == ["zed"]
+
+    export(vault, scratch, {"Ana Example.md": shows, "Attachments/0A1B-video.mov": big})
+
+    assert (vault / "Attachments" / "0A1B-video.mov").read_bytes() == big
+    assert [t for *_, t in messages(vault / "Ana Example.md")] == [
+        "earlier", "![[Attachments/0A1B-video.mov]]"]
