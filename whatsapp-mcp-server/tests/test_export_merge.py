@@ -218,18 +218,18 @@ def test_a_copy_that_dated_evening_messages_by_the_next_day_is_lined_up_not_doub
 
 def test_a_placeholder_or_unknown_label_never_replaces_a_real_name(tmp_path):
     vault, scratch = folders(tmp_path)
-    old = {"2026-03-01": [(600, "Kevin Example", "march")]}
-    (vault / "Kevin Example.md").write_bytes(chat("Kevin Example", PN, old).encode("utf-8"))
+    old = {"2026-03-01": [(600, "Quinn Example", "march")]}
+    (vault / "Quinn Example.md").write_bytes(chat("Quinn Example", PN, old).encode("utf-8"))
     unnamed = "Chat with an unknown number (WhatsApp) a1b2c3.md"
     new = {"2026-11-01": [(600, "Chat with an unknown number", "november")]}
 
     export(vault, scratch, {unnamed: chat("+" + PHONE, PN, new, heading="Chat with an unknown number")})
 
-    assert names(vault) == ["Kevin Example.md"]
-    got = messages(vault / "Kevin Example.md")
-    assert [(who, t) for _, _, who, t in got] == [("Kevin Example", "march"), ("Kevin Example", "november")]
-    text = (vault / "Kevin Example.md").read_text(encoding="utf-8")
-    assert "# WhatsApp: Kevin Example" in text and 'contact: "Kevin Example"' in text
+    assert names(vault) == ["Quinn Example.md"]
+    got = messages(vault / "Quinn Example.md")
+    assert [(who, t) for _, _, who, t in got] == [("Quinn Example", "march"), ("Quinn Example", "november")]
+    text = (vault / "Quinn Example.md").read_text(encoding="utf-8")
+    assert "# WhatsApp: Quinn Example" in text and 'contact: "Quinn Example"' in text
 
 
 def test_a_file_named_after_a_number_is_combined_into_the_unknown_number_file(tmp_path):
@@ -1745,6 +1745,210 @@ def test_the_other_persons_lines_all_take_the_chats_fuller_name(tmp_path):
 
         assert names(vault) == ["Pat Example.md"]
         assert {who for _, _, who, _ in messages(vault / "Pat Example.md")} == {"Pat Example"}
+
+
+# A member's own frontmatter lines in shapes no exporter writes: a comment between a list's items,
+# a list and a quoted text continued at the start of a line, a key written twice, a block of text
+# that keeps its last line breaks, keys quoted, holding a space or an accented letter, a list
+# printed as JSON.
+OWN_LINES = ["tags:", "- first topic", "# a remark kept by hand", "- second topic",
+             "topics: [first topic,", "second topic]", "rating: 3",
+             'summary: "line one of a block', 'item from a hand edit"',
+             "related people:", "- Sam Example", chr(0xE9) + "lan list:", "  - Lee Example",
+             '"hand list":', "- item from a hand edit", "rating: 5",
+             "items: [", '  "first topic",', '  "second topic"', "]",
+             "notes: |+", "  line one of a block", ""]
+BRIDGE_KEYS = {"type", "contact", "phone", "jid", "alias_jids", "chat_type", "message_count",
+               "first_message", "last_message", "last_message_ts", "last_transcript_ts", "last_sync",
+               "participants_count"}
+
+
+def bridge_carried(lines):
+    """The lines the WhatsApp bridge carries from the file at its own path
+    (extractNonCanonicalFrontmatter): each unindented line holding a colon, for a key it does not
+    write. No item of a list, no line a value continues on."""
+    return [ln for ln in lines if ln.strip() and ln[0] not in " \t" and ln.find(":") > 0
+            and ln[:ln.index(":")].strip() not in BRIDGE_KEYS]
+
+
+def test_the_replaced_files_own_frontmatter_lines_stay_as_written(tmp_path):
+    # Each exporter carries a member's lines its own way: the WhatsApp bridge only the lines that
+    # start with a key, the iMessage exporter rewritten by its YAML library, sorted among its own
+    # keys. The file keeps them as and where it held them, and reads them back as the same values.
+    vault, scratch = folders(tmp_path / "whatsapp")
+    march = {"2026-03-01": [(600, "Pat Example", "a line from march")]}
+    both = dict(march, **{"2026-12-15": [(1200, "Pat Example", "a line from december")]})
+    (vault / "Pat Example.md").write_bytes(
+        chat("Pat Example", PN, march, ts=1795000000, extra=OWN_LINES).encode("utf-8"))
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, both, extra=bridge_carried(OWN_LINES))})
+
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == chat("Pat Example", PN, both,
+                                                                               extra=OWN_LINES)
+
+    vault, scratch = imessage_folders(tmp_path / "imessage")
+    body = "## 2026-03-01\n\n**10:00 AM** Pat Example: a line from march"
+    later = body + "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: a line from december"
+    own = "\n".join(OWN_LINES) + "\n"
+    (vault / "Pat Example.md").write_bytes(
+        pat_imessage(1, body).replace("kind: direct\n", "kind: direct\n" + own).encode("utf-8"))
+    rewritten = pat_imessage(2, later).replace(
+        "kind: direct\n", "hand list:\n- item from a hand edit\nitems:\n- first topic\n- second topic\n"
+        "kind: direct\n").replace(
+        "type: imessage-chat\n", "notes: 'line one of a block\n\n\n  '\nrating: 5\nrelated people:\n"
+        "- Sam Example\nsummary: line one of a block item from a hand edit\ntags:\n- first topic\n"
+        "- second topic\ntopics:\n- first topic\n- second topic\ntype: imessage-chat\n"
+        + chr(0xE9) + "lan list:\n- Lee Example\n")
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": rewritten})
+
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == pat_imessage(2, later).replace(
+            "kind: direct\n", "kind: direct\n" + own)
+
+    yaml = pytest.importorskip("yaml")
+    values = yaml.safe_load((vault / "Pat Example.md").read_text(encoding="utf-8").split("---\n")[1])
+    assert {key: values[key] for key in yaml.safe_load(own)} == yaml.safe_load(own)
+    assert values["message_count"] == 2 and values["type"] == "imessage-chat"
+
+
+# A member's values holding lines that read like an exporter's entries: a list printed as JSON
+# with an exporter's key inside, a quoted text continued on a line that starts with one, a block of
+# text holding a quote.
+VALUE_LINES = ["meta: {", '"type": "friend",', '"contact": "Sam Example"', "}",
+               'bio: "line one of a block', 'jid: item from a hand edit"',
+               "notes: |", '  he said "hi', "rating: 5"]
+
+
+def test_a_line_inside_a_members_value_is_never_the_exporters(tmp_path):
+    # Such a line is the value's: never the chat's id or last message, and never replaced with the
+    # exporter's entry. An entry the exporter adds goes where it writes it, and a list it writes is
+    # its own, whole: a remark typed between the items goes with them.
+    vault, scratch = folders(tmp_path / "whatsapp")
+    march = {"2026-03-01": [(600, "Pat Example", "a line from march")]}
+    both = dict(march, **{"2026-12-15": [(1200, "Pat Example", "a line from december")]})
+    (vault / "Pat Example.md").write_bytes(
+        chat("Pat Example", PN, march, ts=1795000000, extra=VALUE_LINES).encode("utf-8"))
+    expected = chat("Pat Example", PN, both, aliases=[LID], extra=VALUE_LINES)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, both, aliases=[LID],
+                                                       extra=bridge_carried(VALUE_LINES))})
+
+        assert names(vault) == ["Pat Example.md"]
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == expected
+
+    vault, scratch = imessage_folders(tmp_path / "imessage")
+    body = "## 2026-03-01\n\n**10:00 AM** Pat Example: a line from march"
+    later = body + "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: a line from december"
+    member = ('---\nabout: {\n"type": "friend",\n"contact": "Sam Example"\n}\n'
+              'bio: "line one of a block\nlast_message_ts: 1799999999"\n')
+    notes = 'notes: |\n  he said "hi\ntype: imessage-chat\n'
+    (vault / "Pat Example.md").write_bytes((member + pat_imessage(1, body)[4:].replace(
+        "- iMessage;-;+15555550100\n", "- iMessage;-;+15555550100\n# a remark kept by hand\n"
+        "- iMessage;-;+15555550199\n").replace("type: imessage-chat\n", notes)).encode("utf-8"))
+    # The iMessage exporter's own rewrite: its YAML library reads the member's values and writes
+    # them its way, sorted among its own keys.
+    rewritten = pat_imessage(2, later).replace(
+        "---\n", "---\nabout:\n  contact: Sam Example\n  type: friend\n"
+        "bio: 'line one of a block last_message_ts: 1799999999'\n", 1).replace(
+        "type: imessage-chat\n", "notes: 'he said \"hi\n\n  '\ntype: imessage-chat\n")
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": rewritten})
+
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == member + pat_imessage(
+            2, later)[4:].replace("type: imessage-chat\n", notes)
+
+    yaml = pytest.importorskip("yaml")
+    values = yaml.safe_load(expected.split("---\n")[1])
+    assert values["meta"] == {"type": "friend", "contact": "Sam Example"} and values["jid"] == PN
+    values = yaml.safe_load((vault / "Pat Example.md").read_text(encoding="utf-8").split("---\n")[1])
+    assert values["bio"] == "line one of a block last_message_ts: 1799999999"
+    assert values["chat_guids"] == ["iMessage;-;+15555550100"] and values["last_message_ts"] == 1797000000
+    assert values["notes"] == 'he said "hi\n' and values["message_count"] == 2
+
+
+def test_a_second_run_leaves_the_frontmatter_as_the_first_wrote_it(tmp_path):
+    # The result takes a fuller-named copy's path. The iMessage exporter carried a key from the
+    # file at its own path, sorted among its own, and that file then goes to the moved folder, so
+    # the next export carries nothing: the second run writes what the first wrote.
+    vault, scratch = imessage_folders(tmp_path)
+    body = "## 2026-03-01\n\n**10:00 AM** Pat Example: a shared line from march"
+    later = body + "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: a line from december"
+    (vault / "Pat Example.md").write_bytes(pat_imessage(1, body).replace(
+        "type: imessage-chat\n", "type: imessage-chat\nhand list: [Lee Example]\n").encode("utf-8"))
+    (vault / "Pat.md").write_bytes(pat_imessage(1, body.replace("Pat Example:", "Pat:")).replace(
+        "'Pat Example'", "'Pat'").replace("message_count: 1\n", "message_count: 1\nrating: 5\n").encode("utf-8"))
+    new = pat_imessage(2, later.replace("Pat Example:", "Pat:")).replace("'Pat Example'", "'Pat'")
+
+    export(vault, scratch, {"Pat.md": new.replace("message_count: 2\n", "message_count: 2\nrating: 5\n")})
+    first = (vault / "Pat Example.md").read_text(encoding="utf-8")
+    export(vault, scratch, {"Pat.md": new})
+
+    assert names(vault) == ["Pat Example.md"]
+    assert {"hand list: [Lee Example]", "rating: 5"} <= set(first.split("\n"))
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == first
+
+
+def test_a_fuller_named_copy_where_no_message_reads_stays_where_it_is(tmp_path):
+    # The fuller-named copy holds the chat's frontmatter, but no read finds a message line in it
+    # (another clock, hour headings). It keeps its place, so its lines stay in the live vault.
+    shared = {"2026-02-05": [(600, "Pat Example", "a shared line from february")]}
+    new = chat("Pat", LID, dict(shared, **{"2026-12-01": [(600, "Pat", "december")]}), aliases=[PN],
+               ts=1797500000)
+    head = chat("Pat Example", PN, shared, ts=1795000000).split("\n---\n")[0] + "\n---\n\n# WhatsApp: Pat Example\n\n"
+    for n, body in enumerate(("## 2025-06-01\n\n**14:05** Pat Example: a 24-hour line\n",
+                              "## 2025-06-01\n\n### 14:05 Pat Example\nA 24-hour line\n")):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes((head + body).encode("utf-8"))
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat.md": new})
+
+            assert names(vault) == ["Pat Example.md", "Pat.md"] and moved(vault) == []
+            assert (vault / "Pat Example.md").read_text(encoding="utf-8") == head + body
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags") or not hasattr(stat, "UF_IMMUTABLE")
+                    or os.geteuid() == 0, reason="needs a file its owner cannot replace")
+def test_a_locked_file_the_result_keeps_a_copy_of_leaves_no_copy_behind(tmp_path):
+    # The file at the result's path does not read back exactly, so the result keeps a copy of it
+    # first, and it is locked in Finder, so the result cannot take its place. Each run says which
+    # file it could not replace, and leaves no copy of it behind.
+    shared = {"2026-02-05": [(600, "Pat Example", "a shared line from february"),
+                             (610, "You", "a shared reply from february")]}
+    odd = chat("Pat Example", PN, shared, ts=1795000000).replace("\n\n**10:00 AM**", "\n**10:00 AM**", 1)
+    exports = ({"Pat.md": chat("Pat", LID, dict(shared, **{"2026-12-01": [(600, "Pat", "december")]}),
+                               aliases=[PN], ts=1797500000)},
+               {"Pat Example.md": chat("Pat Example", PN, dict(shared, **{"2026-12-01": [
+                   (600, "Pat Example", "december")]}), ts=1797500000)})
+    for n, written in enumerate(exports):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(odd.encode("utf-8"))
+        os.chflags(vault / "Pat Example.md", stat.UF_IMMUTABLE)
+        try:
+            for _ in range(2):
+                if scratch.exists():
+                    for p in scratch.rglob("*"):
+                        os.chflags(p, 0)
+                    shutil.rmtree(scratch)
+                shutil.copytree(vault, scratch)
+                for p in scratch.rglob("*"):
+                    os.chflags(p, 0)  # the exporter writes its own files
+                for name, text in written.items():
+                    (scratch / name).write_bytes(text.encode("utf-8"))
+                r = subprocess.run([sys.executable, "-I", str(SCRIPT), str(vault), str(scratch)],
+                                   capture_output=True, text=True, encoding="utf-8")
+                failed = [line for line in r.stdout.split("\n") if "FAILED" in line]
+
+                assert r.returncode == 1 and len(failed) == 1 and "Pat Example.md" in failed[0], r.stdout
+                assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+        finally:
+            for p in (tmp_path / str(n)).rglob("*"):
+                os.chflags(p, 0)
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == odd
 
 
 def test_a_name_holding_a_colon_never_moves_into_a_line(tmp_path):

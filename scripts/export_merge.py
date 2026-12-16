@@ -83,14 +83,26 @@ YAML_WORDS = {"true", "false", "yes", "no", "on", "off", "null", "y", "n", "~"}
 # Characters a YAML reader refuses, or reads as a line break, inside a quoted value.
 NEEDS_ESCAPE = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f%s]" % "".join(
     map(chr, (0x2028, 0x2029, 0xFFFE, 0xFFFF))))
-# Frontmatter keys the exporters own. Any other single-line key is a downstream tool's or the
-# member's, and the combined file keeps it.
-EXPORTER_KEYS = {
-    "type", "contact", "phone", "jid", "alias_jids", "chat_type", "message_count", "first_message",
-    "last_message", "last_message_ts", "last_transcript_ts", "last_sync", "participants_count",
-    "kind", "service", "chat_guid", "chat_guids", "chat_rowid", "chat_rowids", "phones", "email",
-    "emails", "participants",
+# Frontmatter keys each exporter writes, by the type it writes. Any other key is a downstream
+# tool's or the member's, and the combined file keeps it.
+OWNED_KEYS = {
+    "whatsapp-chat": {"type", "contact", "phone", "jid", "alias_jids", "chat_type", "message_count",
+                      "first_message", "last_message", "last_message_ts", "last_transcript_ts",
+                      "last_sync", "participants_count"},
+    "imessage-chat": {"type", "contact", "service", "chat_guid", "chat_guids", "chat_rowid",
+                      "chat_rowids", "kind", "message_count", "first_message", "last_message",
+                      "last_message_ts", "last_sync", "email", "emails", "phone", "phones",
+                      "participants"},
 }
+EXPORTER_KEYS = set().union(*OWNED_KEYS.values())  # an export of another type
+# A frontmatter line that starts an entry: a key at the start of the line, plain or quoted, then
+# ":" and a space or the line's end, outside any value an earlier line left open. Any other line
+# belongs to the entry above it: an item, a line of a block of text, a value continued on the next
+# line.
+KEY_LINE = re.compile(r"""(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s#'"\[\]{},&*!|>%@`?:-].*?))[ \t]*:(?:[ \t]|$)""")
+# Where a line's value starts: past the indentation, a list item's "- " and a key with its ":"
+# (group 1, empty when the line has neither), then any anchor or tag.
+VALUE_START = re.compile(r"""[ \t]*((?:-[ \t]+)*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#'"\[\]{},&*!|>%@`?:-].*?)[ \t]*:(?:[ \t]+|$))?)(?:[&!]\S*[ \t]+)*""")
 
 
 # --- frontmatter and identity ---------------------------------------------------------------
@@ -173,27 +185,25 @@ def yaml_scalar(value: str, style: str) -> str:
 
 
 def parse_fields(fm: str) -> dict:
-    """Top-level scalar and list fields of a simple YAML frontmatter block. Only a newline ends a
+    """Top-level scalar and list fields of a simple YAML frontmatter block, each read from its own
+    entry (see _chunks), never from a line inside another entry's value. Only a newline ends a
     line: a name may hold another line break character (U+2028, U+0085)."""
     out: dict = {}
-    key = None
-    for line in fm.split("\n"):
-        m = re.match(r"^([A-Za-z_][\w-]*):\s*(.*)$", line)
-        if m:
-            key, val = m.group(1), m.group(2).strip()
-            if val == "":
-                out[key] = []
-            elif val.startswith("["):
-                try:
-                    out[key] = [str(x) for x in json.loads(val)]
-                except ValueError:
-                    out[key] = [_scalar(x) for x in val.strip("[]").split(",") if x.strip()]
-            else:
-                out[key] = _scalar(val)
+    for key, part in _chunks(fm.split("\n")):
+        m = re.match(r"([A-Za-z_][\w-]*):\s*(.*)$", part[0]) if key is not None else None
+        if not m:
             continue
-        m = re.match(r"^\s*-\s+(.*)$", line)
-        if m and key is not None and isinstance(out.get(key), list):
-            out[key].append(_scalar(m.group(1)))
+        val = m.group(2).strip()
+        if val == "":
+            items = (re.match(r"\s*-\s+(.*)$", line) for line in part[1:])
+            out[key] = [_scalar(i.group(1)) for i in items if i]
+        elif val.startswith("["):
+            try:
+                out[key] = [str(x) for x in json.loads(val)]
+            except ValueError:
+                out[key] = [_scalar(x) for x in val.strip("[]").split(",") if x.strip()]
+        else:
+            out[key] = _scalar(val)
     return out
 
 
@@ -500,22 +510,24 @@ class ChatFile:
             return cls(path, text.replace("\r\n", "\n"), exact=False)
         return cls(path, text.replace("\r\n", "\n"))  # a file saved with Windows line endings
 
+    def number(self, key: str) -> int:
+        """A whole number the frontmatter gives for key, or -1."""
+        v = self.fields.get(key)
+        return int(v) if isinstance(v, str) and re.fullmatch(r"[0-9]+", v) else -1
+
     def count(self) -> int:
-        m = re.search(r"^message_count:\s*['\"]?(\d+)['\"]?\s*$", self.fm or "", re.M)
-        return int(m.group(1)) if m else -1
+        return self.number("message_count")
 
     def last_ts(self) -> int:
-        m = re.search(r"^last_message_ts:\s*['\"]?(\d+)['\"]?\s*$", self.fm or "", re.M)
-        return int(m.group(1)) if m else 0
+        return max(self.number("last_message_ts"), 0)
 
     def recency(self) -> tuple:
         """What orders copies newest first: the last message, then the day the copy was exported
         and its newest transcript (a decode, a transcript or an edit never moves the last
         message)."""
-        day = re.search(r"^last_sync:\s*['\"]?(\d{4})-(\d{2})-(\d{2})", self.fm or "", re.M)
-        heard = re.search(r"^last_transcript_ts:\s*['\"]?(\d+)['\"]?\s*$", self.fm or "", re.M)
+        day = re.match(r"([0-9]{4})-([0-9]{2})-([0-9]{2})", str(self.fields.get("last_sync", "")))
         return (self.last_ts(), int("".join(day.groups())) if day else 0,
-                int(heard.group(1)) if heard else 0)
+                max(self.number("last_transcript_ts"), 0))
 
     def plain_pre(self) -> bool:
         """Before its first day only blank lines and the heading: combining it into another file
@@ -849,59 +861,102 @@ def bracket_kind(text: str) -> str:
 
 
 def _set_line(lines: list, key: str, value) -> None:
-    """Replace a top-level `key: value` frontmatter line, keeping its quote style."""
-    for i, line in enumerate(lines):
-        m = re.match(r"^%s:[ \t]*(.*)$" % re.escape(key), line)
-        if not m:
-            continue
-        old = m.group(1)
-        if isinstance(value, int):
-            new = str(value)
-        else:
-            new = yaml_scalar(value, old[:1] if old[:1] in "'\"" else "")
-        lines[i] = "%s: %s" % (key, new)
-        return
+    """Replace a top-level `key: value` frontmatter entry with one line, keeping its quote style:
+    the whole entry, a name a YAML writer wrapped onto a second line included."""
+    at = 0
+    for k, part in _chunks(lines):
+        if k == key:
+            m = re.match(r"%s:[ \t]*(.*)$" % re.escape(key), part[0])
+            if m:
+                old = m.group(1)
+                if isinstance(value, int):
+                    new = str(value)
+                else:
+                    new = yaml_scalar(value, old[:1] if old[:1] in "'\"" else "")
+                lines[at:at + len(part)] = ["%s: %s" % (key, new)]
+            return
+        at += len(part)
 
 
-def _extra_lines(fm: str, have: set) -> list:
-    """Single-line frontmatter entries the exporter does not own and `have` lacks."""
-    out = []
-    lines = fm.split("\n")
-    for i, line in enumerate(lines):
-        m = re.match(r"^([A-Za-z_][\w-]*):[ \t]*(\S.*)$", line)
-        if not m or m.group(1) in EXPORTER_KEYS or m.group(1) in have:
+def _key(line: str):
+    """The key a frontmatter line starts an entry with, as YAML reads it; None for any other line."""
+    m = KEY_LINE.match(line)
+    if not m:
+        return None
+    if m.group(1) is not None:
+        return re.sub(r"\\(.)", r"\1", m.group(1))
+    return m.group(2).replace("''", "'") if m.group(2) is not None else m.group(3)
+
+
+def _opened(lines: list) -> list:
+    """For each frontmatter line, whether it belongs to a value an earlier line left open: a quoted
+    text or a bracketed list not yet closed, or a block of text ("|", ">") whose lines are indented
+    under it. Such a line is that value's, whatever it looks like (a key, a comment)."""
+    out, stack, node, block = [], "", False, None
+    for line in lines:
+        indent = len(line) - len(line.lstrip(" \t"))
+        if block is not None and (not line.strip() or indent > block):
+            out.append(True)
             continue
-        if m.group(2)[0] in "|>" or (i + 1 < len(lines) and lines[i + 1][:1] in (" ", "\t", "-")):
-            continue  # a block value spans several lines: not carried over
-        out.append(line)
-        have.add(m.group(1))
+        out.append(bool(stack))
+        block, i = None, 0
+        if not stack:
+            m = VALUE_START.match(line)
+            i, node = m.end(), bool(m.group(1))
+        while i < len(line):
+            ch, top = line[i], stack[-1:]
+            if top in ('"', "'"):
+                if ch == "\\" and top == '"' or top == "'" and line.startswith("''", i):
+                    i += 1
+                elif ch == top:
+                    stack, node = stack[:-1], False
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+                break
+            elif node and ch in "\"'":
+                stack += ch
+            elif node and not stack and ch in "|>":
+                block = indent
+                break
+            elif ch in "[{" and (node or stack):
+                stack, node = stack + ("]" if ch == "[" else "}"), True
+            elif ch == top:
+                stack, node = stack[:-1], False
+            elif stack and (ch == "," or ch == ":" and line[i + 1:i + 2] in ("", " ", "\t")):
+                node = True
+            elif ch not in " \t":
+                if not stack:
+                    break
+                node = False
+            i += 1
     return out
 
 
-def _entry_end(lines: list, i: int) -> int:
-    """Where the frontmatter entry starting at lines[i] ends: after the lines its value spans (an
-    item per line, a block of text, blank lines inside one)."""
-    j = i + 1
-    while j < len(lines):
-        k = j
-        while k < len(lines) and not lines[k].strip():
-            k += 1
-        if k < len(lines) and lines[k][:1] in (" ", "\t", "-"):
-            j = k + 1
-        else:
-            break
-    return j
-
-
-def _entries(fm: str) -> list:
-    """(key, text) of every frontmatter entry the exporters do not own, each with the lines its
-    value spans, first one of a key only."""
-    out, seen, lines = [], set(), (fm or "").split("\n")
+def _chunks(lines: list) -> list:
+    """The frontmatter's entries in order, as [key, lines]. An entry runs from its key line to the
+    next line that starts one: a key at the start of a line, or a comment followed, past blank
+    lines and other comments, by a key or by the end; never a line inside a value an earlier line
+    left open (see _opened). A comment, and lines above the first entry, have key None."""
+    kinds = ["value" if inside else "key" if _key(line) is not None else "#" if line[:1] == "#"
+             else "" if not line.strip() else "value" for line, inside in zip(lines, _opened(lines))]
+    out = [[None, []]]
     for i, line in enumerate(lines):
-        m = re.match(r"^([A-Za-z_][\w-]*):", line)
-        if m and m.group(1) not in EXPORTER_KEYS and m.group(1) not in seen:
-            seen.add(m.group(1))
-            out.append((m.group(1), "\n".join(lines[i:_entry_end(lines, i)])))
+        if kinds[i] == "key" or kinds[i] == "#" and next(
+                (k for k in kinds[i + 1:] if k not in ("", "#")), "key") == "key":
+            out.append([_key(line) if kinds[i] == "key" else None, []])
+        out[-1][1].append(line)
+    return [c for c in out if c[1]]
+
+
+def _extra_lines(fm: str, have: set, owned: set) -> list:
+    """Entries of one line a copy holds, for a key the exporter does not write and `have` lacks:
+    each whole on its line, never a value that spans lines."""
+    out = []
+    for key, part in _chunks(fm.split("\n")):
+        part = [line for line in part if line.strip()]
+        m = re.match(r"([A-Za-z_][\w-]*):[ \t]*([^\s|>&*!%@`].*)$", part[0]) if len(part) == 1 else None
+        if m and key not in owned and key not in have and not _opened(part + [""])[1]:
+            out.append(part[0])
+            have.add(key)
     return out
 
 
@@ -974,21 +1029,43 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     last = max([incoming.last_ts()] + [c.last_ts() for c in copies])
     if last > incoming.last_ts():
         _set_line(lines, "last_message_ts", last)
-    if pre_from is not None:
-        # The file the result replaces keeps its own entries for the keys the exporters do not
-        # write, whole and as written: the exporter carries them only from the file at its own path
-        # (another copy, which goes to the moved folder whole), the WhatsApp one without the lines
-        # a value spans, the iMessage one rewriting a list an item per line.
-        for key, entry in _entries(pre_from.fm):
-            at = next((i for i, ln in enumerate(lines) if re.match(r"^%s:" % re.escape(key), ln)), None)
-            if at is None:
-                lines += entry.split("\n")
+    owned = OWNED_KEYS.get(incoming.fields.get("type"), EXPORTER_KEYS)
+    at = len(lines)
+    if pre_from is not None and pre_from.fm is not None:
+        # The file the result replaces keeps its frontmatter as it holds it (a list, a block of
+        # text, a comment, a key written twice, quoted or holding a space), with the exporter's
+        # entries in place of its own: an exporter carries the other lines only from the file at
+        # its own path, which may be another copy, the WhatsApp one without the lines a value
+        # spans, the iMessage one rewriting them. Only the first entry of a key the exporter writes
+        # is its own; a later one is a line it carried over.
+        mine = {}
+        for key, part in _chunks(lines):
+            if key in owned and key not in mine:
+                mine[key] = part
+        theirs = _chunks(pre_from.fm.split("\n"))
+        kept = {key for key, _ in theirs if key in mine}
+        # An entry of the exporter's the file lacks goes where the exporter puts it: before the
+        # next of its entries the file has, or after the last.
+        before, waiting = {}, []
+        for key, part in mine.items():
+            if key in kept:
+                before[key], waiting = waiting, []
             else:
-                lines[at:_entry_end(lines, at)] = entry.split("\n")
-    have = {m.group(1) for m in (re.match(r"^([A-Za-z_][\w-]*):", ln) for ln in lines) if m}
-    for c in copies:
-        if c is not pre_from:
-            lines += _extra_lines(c.fm, have)
+                waiting.append(part)
+        lines, at = [], 0
+        for key, part in theirs:
+            if key not in owned:
+                lines += part
+            elif key in mine:
+                for p in before[key] + [mine.pop(key)]:
+                    lines += p
+                at = len(lines)
+        lines[at:at] = [line for p in waiting for line in p]
+        at += sum(map(len, waiting))
+    # Another copy's entries of one line go right after the exporter's (at the end when no file is
+    # replaced), so the replaced file's last entry stays last.
+    have = {k for k, _ in _chunks(lines) if k is not None}
+    lines[at:at] = [line for c in copies if c is not pre_from for line in _extra_lines(c.fm, have, owned)]
     text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final)
     return text, added
 
@@ -1037,7 +1114,7 @@ class Mover:
         """A copy of path in the moved folder, made before path is replaced."""
         target = self._free(path.relative_to(self.vault))
         try:
-            shutil.copy2(path, target)
+            copy_file(path, target)
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -1052,6 +1129,14 @@ class Mover:
         self.moved.append(f"incoming {rel} (shorter) -> {target}")
 
 
+def copy_file(src: Path, dst: Path) -> None:
+    """A copy of src at dst with its text, dates and Finder tags, never its flags: a copy of a file
+    locked in Finder would be locked too, and could not be taken back or put in place."""
+    shutil.copy2(src, dst)
+    if getattr(os.stat(dst), "st_flags", 0):
+        os.chflags(dst, 0)
+
+
 def stage_text(path: Path, text, src: Path = None) -> Path:
     """A temporary file beside path holding text (or a copy of src), to put in place with
     os.replace: a reader never sees half a file. Its name is short, as path's own name may already
@@ -1060,7 +1145,7 @@ def stage_text(path: Path, text, src: Path = None) -> Path:
     tmp = path.with_name(".merge-%d.tmp" % os.getpid())
     try:
         if src is not None:
-            shutil.copy2(src, tmp)
+            copy_file(src, tmp)
         else:
             with open(tmp, "w", encoding="utf-8", newline="") as fh:
                 fh.write(text)
@@ -1204,9 +1289,10 @@ class Run:
                 return False
             return mine is None or fuller_name(c.display(), inc.display())
 
-        # A copy that does not read back exactly may name the chat too: the result then takes its
-        # path, and it keeps a copy in the moved folder (see replaced).
-        better = [c for c in copies + unreadable if better_name(c)]
+        # A copy that does not read back exactly may name the chat too, when a lenient read finds
+        # its messages: the result then takes its path, and it keeps a copy in the moved folder
+        # (see replaced). One where no read finds a message stays where it is.
+        better = [c for c in copies + [u for u in unreadable if u.days] if better_name(c)]
         # Never a shorter form of a name another of them has ("Pat E." of "Pat Example").
         better = [c for c in better if not any(fuller_name(o.display(), c.display()) for o in better)]
         name_file = max(better, key=lambda c: (c.last_ts(), c.count(), c.path.name)) if better else inc
@@ -1325,7 +1411,13 @@ class Run:
                 else:
                     self.chat(src, rel, inc, copies, own_paths)
             except OSError as e:  # one file's failure (a full disk) never stops the others
-                self.errors.append(f"{rel}: {e.__class__.__name__}: {e.strerror or e}")
+                # The vault file the error names when it is another (a locked file the result was
+                # to replace), never a staged one.
+                named = [Path(f) for f in (e.filename2, e.filename) if isinstance(f, (str, Path))]
+                other = [p for p in named if not p.name.startswith(".merge-")
+                         and p.is_relative_to(self.vault) and path_key(p) != path_key(self.vault / rel)]
+                about = f" ({other[0].relative_to(self.vault)})" if other else ""
+                self.errors.append(f"{rel}: {e.__class__.__name__}: {e.strerror or e}{about}")
                 if src.suffix != ".md":
                     failed.append(rel.name)
 
