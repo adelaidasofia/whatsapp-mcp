@@ -29,9 +29,9 @@ For each chat file the exporter wrote this run:
 
 A file this script cannot read back exactly (an unexpected layout) is never rebuilt from a parse,
 and nor is a copy with a note above its first day unless it is the file the result replaces (the
-note stays): other copies like that are left where they are while the chat is combined without
-them. At the export's own path, a file that does not read back stays when it has more messages,
-and the export is kept aside.
+note stays): other copies like that are left where they are, whole, and their messages are
+combined into the chat all the same. At the export's own path, a file that does not read back
+stays when it has more messages, and the export is kept aside.
 
 Only a file the exporter wrote this run speaks for its chat. The scratch folder starts as a copy of
 the vault, so a scratch file that matched the vault when this run started changes nothing, even

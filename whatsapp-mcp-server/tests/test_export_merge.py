@@ -917,6 +917,57 @@ def test_a_day_whose_heading_was_edited_stays_in_the_live_file(tmp_path):
         assert moved(vault) == ["Pat Example.md"]
 
 
+def test_a_day_heading_edited_by_hand_loses_no_message(tmp_path):
+    # Known limit: a day heading a member edited or removed by hand reads as text, so that day's
+    # messages read as the day before's (or, under the first heading, as part of the note above
+    # it) and can show twice once the export holds that day. No message of either copy is lost,
+    # and a second run changes nothing.
+    days = {"2026-01-05": [(600, "Pat Example", "january")],
+            "2026-02-05": [(660, "You", "february")],
+            "2026-03-05": [(720, "Pat Example", "a line from march")]}
+    later = dict(days, **{"2026-11-02": [(700, "Pat Example", "november")]})
+    for n, (heading, edited) in enumerate([("## 2026-02-05\n", "## 2026-02-05 (first call)\n"),
+                                           ("## 2026-02-05\n", "## 2026-02-05 \n"),
+                                           ("## 2026-02-05\n", "### 2026-02-05\n"),
+                                           ("## 2026-02-05\n\n", ""),
+                                           ("## 2026-01-05\n", "## 2026-01-05 (first call)\n")]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, days)
+        assert heading in old
+        (vault / "Pat Example.md").write_bytes(old.replace(heading, edited).encode("utf-8"))
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, later, ts=1797500000)})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert all("**%s** %s: %s" % (clock(m), who, line) in live
+                       for msgs in later.values() for m, who, line in msgs)
+            assert text in (None, live)
+            text = live
+
+
+def test_a_file_whose_frontmatter_is_indented_as_a_whole_is_left_as_it_is(tmp_path):
+    # Known limit: YAML reads a frontmatter indented as a whole as the file's own keys, but no
+    # exporter writes one, and the merge reads a chat's ids from unindented lines only, as the
+    # bridge does. Such a file names no chat: it stays as it is with every message it holds, and
+    # a message the chat holds too shows in both files.
+    vault, scratch = folders(tmp_path)
+    lines = chat("Pat Example", PN, {"2025-01-01": [(600, "Pat Example", "an older line")],
+                                     "2026-12-14": [(600, "Pat Example", "a phone line")]}).split("\n")
+    end = lines.index("---", 1)
+    indented = "\n".join(lines[:1] + ["  " + line for line in lines[1:end]] + lines[end:])
+    (vault / "Pat Example (old).md").write_bytes(indented.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-12-14": [(600, "Pat Example", "a phone line")],
+                                   "2026-12-15": [(1200, "Pat Example", "a line from december")]},
+               ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert names(vault) == ["Pat Example (old).md", "Pat Example.md"] and moved(vault) == []
+        assert (vault / "Pat Example (old).md").read_text(encoding="utf-8") == indented
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == ["a phone line", "a line from december"]
+
+
 def test_a_note_typed_under_a_message_doubles_no_message_and_keeps_a_copy(tmp_path):
     note = "Note: call her back about the venue"
     for last in ("see you", "see you tomorrow at the cafe"):
