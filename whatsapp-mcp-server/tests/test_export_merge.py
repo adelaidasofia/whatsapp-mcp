@@ -1309,34 +1309,73 @@ def test_an_export_pasting_its_first_days_heading_loses_no_message(tmp_path):
 def test_an_older_file_whose_first_day_pastes_its_own_heading_doubles_no_message(tmp_path):
     # A first-day message can paste that day's heading over a line of the day. An older file holding
     # it unescaped starts with two headings of one date, like a member's note quoting a message with
-    # its heading above the first day. A note quotes lines the file holds further down; the first
-    # day holds the pasting message, which no line further down repeats. So the first heading is the
-    # day, the pasted one is text, and no message shows twice or is lost: also when the sender then
-    # deleted the pasting message, which the older file still holds.
+    # its heading above the first day. A note's quoted lines each have a message alike them at their
+    # time and of their side further down; the first day holds the pasting message, which no message
+    # further down repeats, also when the same side writes again that minute (in a group, any other
+    # member). So the first heading is the day, the pasted one is text, and no message shows twice
+    # or is lost: also when the sender then deleted the pasting message, which the older file holds.
+    group = "120363000000000001@g.us"
+    pasted = "here is what you said:\n\n## 2026-03-01\n\n**%s** %s: a line from the first day"
+    tonight = {"2026-12-15": [(600, "You", "a new line from tonight")]}
+    for n, (name, jid, first, paste, later) in enumerate([
+            ("Pat Example", PN, (1020, "Pat Example", "a line from the first day"),
+             (1140, "You", pasted % (clock(1020), "Pat Example")), (1200, "Pat Example", "thanks for the reminder")),
+            ("Pat Example", PN, (1020, "Pat Example", "a line from the first day"),
+             (1140, "You", pasted % (clock(1020), "Pat Example")), (1140, "You", "thanks for the reminder")),
+            ("Team Example", group, (1020, "You", "a line from the first day"),
+             (1140, "Ana Example", pasted % (clock(1020), "You")), (1140, "Lee Sample", "thanks for the reminder"))]):
+        kind = {} if jid == PN else {"phone": None, "chat_type": "group"}
+        for kept in (True, False):
+            vault, scratch = folders(tmp_path / str(n) / str(kept))
+            (vault / (name + ".md")).write_bytes(
+                chat(name, jid, {"2026-03-01": [first, paste, later]}, **kind).encode("utf-8"))
+            new = chat(name, jid, dict({"2026-03-01": [first, paste, later] if kept else [first, later]},
+                                       **tonight), ts=1797500000, **kind)
+            text = None
+            for _ in range(2):
+                export(vault, scratch, {name + ".md": new})
+
+                live = (vault / (name + ".md")).read_text(encoding="utf-8")
+                assert live.count("%s: a line from the first day" % first[1]) == 2  # the message and the pasted line
+                assert live.count("%s: here is what you said:" % paste[1]) == 1
+                assert live.count("thanks for the reminder") == 1 and live.count("a new line from tonight") == 1
+                assert [h for h in live.split("\n") if h.startswith("## ")] == ["## 2026-03-01", "## 2026-12-15"]
+                assert "%s: here is what you said:\n\n\\## 2026-03-01\n" % paste[1] in live
+                if kept or jid == PN:  # in a group the time tells nothing: a pasted message line the
+                    # export no longer holds reads as a message of its own (a known limit)
+                    assert ("%s: here is what you said:\n\n\\## 2026-03-01\n\n**%s** %s: a line from the first day\n"
+                            % (paste[1], clock(1020), first[1])) in live  # the pasting message whole
+                assert text in (None, live)
+                text = live
+
+
+def test_a_first_day_pasting_its_heading_before_a_message_sent_twice_loses_no_message(tmp_path):
+    # Known limit: a first day whose message pastes that day's heading over the day's lines, which
+    # its sender then sends again that minute, reads like a member's note quoting the first day: each
+    # line above the pasted heading has a message alike it at its time and of its side under it. The
+    # first heading and the lines under it, up to the pasted one, then stay as a note above the
+    # first day, so those lines can show twice. No message is lost, and a second run changes nothing.
     first = (1020, "Pat Example", "a line from the first day")
     paste = (1140, "You", "here is what you said:\n\n## 2026-03-01\n\n**%s** Pat Example: a line from the first day"
              % clock(1020))
-    later = (1200, "Pat Example", "thanks for the reminder")
-    tonight = {"2026-12-15": [(600, "You", "a new line from tonight")]}
-    for kept in (True, False):
-        vault, scratch = folders(tmp_path / str(kept))
-        (vault / "Pat Example.md").write_bytes(
-            chat("Pat Example", PN, {"2026-03-01": [first, paste, later]}).encode("utf-8"))
-        new = chat("Pat Example", PN, dict({"2026-03-01": [first, paste, later] if kept else [first, later]},
-                                           **tonight), ts=1797500000)
-        text = None
-        for _ in range(2):
-            export(vault, scratch, {"Pat Example.md": new})
+    days = {"2026-03-01": [first, paste, (1140, "You", "here is what you said:")]}
+    vault, scratch = folders(tmp_path)
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, days).encode("utf-8"))
+    new = chat("Pat Example", PN, dict(days, **{"2026-12-15": [(600, "You", "a new line from tonight")]}),
+               ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
 
-            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
-            assert live.count("Pat Example: a line from the first day") == 2  # the message and the pasted line
-            assert live.count("You: here is what you said:") == 1
-            assert live.count("thanks for the reminder") == 1 and live.count("a new line from tonight") == 1
-            assert [h for h in live.split("\n") if h.startswith("## ")] == ["## 2026-03-01", "## 2026-12-15"]
-            assert ("You: here is what you said:\n\n\\## 2026-03-01\n\n**%s** Pat Example: a line from the first day\n"
-                    % clock(1020)) in live  # the pasting message whole
-            assert text in (None, live)
-            text = live
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        line, again = "**%s** Pat Example: a line from the first day\n" % clock(1020), "**%s** You: here is what you said:\n" % clock(1140)
+        assert live.endswith("# WhatsApp: Pat Example\n\n"
+                             + "## 2026-03-01\n\n" + line + again + "\n"  # the note: those lines twice
+                             + "## 2026-03-01\n\n" + line + again + "\n\\## 2026-03-01\n\n" + line + again  # the first day whole
+                             + "\n## 2026-12-15\n\n**%s** You: a new line from tonight\n" % clock(600))
+        assert moved(vault) == []
+        assert text in (None, live)
+        text = live
 
 
 def test_a_note_quoting_a_message_with_its_day_heading_doubles_no_message(tmp_path):
@@ -1391,6 +1430,68 @@ def test_a_note_quoting_a_message_stays_a_note_when_the_message_or_the_quote_cha
             if k and words == texts[k - 1]:
                 assert live == text  # the same export again changes nothing
             text = live
+
+
+def test_a_note_quoting_two_days_with_their_headings_stays_a_note(tmp_path):
+    # A member's note above the first day can quote messages of the chat's first two days, each
+    # under its day heading. Each quoted line has a message alike it at its time and of its side
+    # under the chat's own heading of that date, so the note stays as written, each message shows
+    # once as a message, nothing is moved aside, and a second run changes nothing.
+    note = ("Two days that mattered:\n\n## 2026-03-01\n\n**%s** Pat Example: a line from march\n\n"
+            "## 2026-03-02\n\n**%s** You: a reply on the second of march\n\n" % (clock(1020), clock(600)))
+    days = {"2026-03-01": [(1020, "Pat Example", "a line from march")],
+            "2026-03-02": [(600, "You", "a reply on the second of march")]}
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, days)
+    old = old.replace("# WhatsApp: Pat Example\n\n", "# WhatsApp: Pat Example\n\n" + note)
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, dict(days, **{"2026-12-15": [(600, "You", "a new line from tonight")]}),
+               ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert ("# WhatsApp: Pat Example\n\n" + note + "## 2026-03-01\n\n**%s** Pat Example: a line from march\n\n"
+                "## 2026-03-02\n\n**%s** You: a reply on the second of march\n\n## 2026-12-15\n"
+                % (clock(1020), clock(600))) in live
+        assert "\\## " not in live and moved(vault) == []
+        assert text in (None, live)
+        text = live
+
+
+def test_a_note_quoting_the_first_day_stays_a_note_after_an_export_from_another_time_zone(tmp_path):
+    # An export written in another time zone moves every clock time, so the result's first day no
+    # longer holds the message a member's note above it quotes at the time the note shows. The
+    # result writes the note's heading with a backslash, so a second run reads it as the note and
+    # changes nothing; the file it replaces is kept whole in the moved folder, no message is lost
+    # and none shows twice.
+    days = {"2026-03-01": [(540, "Pat Example", "a line from march"), (600, "You", "a reply from march")],
+            "2026-03-02": [(560, "Pat Example", "a line from the second day")]}
+    note = "Key moment:\n\n## 2026-03-01\n\n**%s** Pat Example: a line from march\n\n" % clock(540)
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, days)
+    old = old.replace("# WhatsApp: Pat Example\n\n", "# WhatsApp: Pat Example\n\n" + note)
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    later = {d: [(m + 300, who, text) for m, who, text in v] for d, v in days.items()}
+    new = chat("Pat Example", PN, dict(later, **{"2026-12-15": [(600, "You", "a new line from tonight")]}),
+               ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert live.endswith(
+            "# WhatsApp: Pat Example\n\nKey moment:\n\n\\## 2026-03-01\n\n**%s** Pat Example: a line from march\n\n"
+            "## 2026-03-01\n\n**%s** Pat Example: a line from march\n**%s** You: a reply from march\n\n"
+            "## 2026-03-02\n\n**%s** Pat Example: a line from the second day\n\n"
+            "## 2026-12-15\n\n**%s** You: a new line from tonight\n" % (clock(540), clock(840), clock(900),
+                                                                       clock(860), clock(600)))
+        assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
+        assert text in (None, live)
+        text = live
 
 
 def test_a_note_whose_quote_a_member_retimed_is_kept_in_the_moved_folder(tmp_path):

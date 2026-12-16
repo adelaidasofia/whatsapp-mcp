@@ -391,14 +391,16 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
     names (`bounds`: first_message and last_message, when it gives both). So a dated line starts a
     day only in that layout, with a date in that range, and as part of the longest run of such
     lines in date order; where two runs are as long, the earlier line, except above the first day,
-    where a dated line gives way to a later one with its date when each message line under it, up
-    to that later one, has a message line at its time and of its side (the member's own or another
-    sender's) under that later one, up to the next dated line in that layout: a member's note
-    quoting the first day's messages with their heading, also once a quoted message's text changed
-    (its sender's edit, a transcript, the merge naming its sender) or a word was added to the quote.
-    A first day pasting its own heading holds the pasting message, which the pasted lines do not;
-    `notes` False: an exporter's file, which has no such note. Any other dated line is text (a line
-    of a pasted note).
+    where a dated line gives way to a later one with its date when each message line from it up to
+    that later one has a message line at its time, of its side (the member's own or another
+    sender's) and alike its text (see alike: the same text, one holding the other, or most of it
+    the same) in the day from that later one on with the date of the dated line above it, up to
+    the next dated line in that layout: a member's note quoting the chat's days with their
+    headings, also once a quoted message's text changed (its sender's edit, a transcript, the merge
+    naming its sender) or words were added to the quote. A first day pasting its own heading holds
+    the pasting message, which the lines under the pasted heading do not, unless the same side sent
+    a message alike it that minute (a message sent twice); `notes` False: an exporter's file, which
+    has no such note. Any other dated line is text (a line of a pasted note).
 
     `every`: every dated line in that layout and range starts a day, in any order (a member's file
     whose days were moved by hand), except a note's above the first day and one whose date starts a
@@ -409,12 +411,26 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
     """
     first, last = bounds or (None, None)
 
-    def said(part: list) -> set:  # the time and side of each message line in part
-        found = (message_line(line) for line in part)
-        return {(ml[0], ml[1] == "You") for ml in found if ml is not None}
-
-    def quoting(i: int, j: int, end: int) -> bool:  # see above: line i quotes the day at line j
-        return said(lines[i + 1:j]) <= said(lines[j + 1:end])
+    def quoting(i: int, j: int) -> bool:  # see above: the lines from line i up to line j quote days
+        days = {}  # each date's first dated line in that layout from line j on, and the next one
+        for k, (n, date) in enumerate(exact):
+            if n >= j:
+                days.setdefault(date, (n, ends[k]))
+        date = None
+        for line in lines[i:j]:
+            d = DAY.fullmatch(line)
+            if d:
+                date = valid_date(d.group(1))
+                continue
+            q = message_line(line)
+            if q is None:
+                continue
+            n, end = days.get(date, (0, 0))
+            if not any(m is not None and m[0] == q[0] and (m[1] == "You") == (q[1] == "You")
+                       and alike(match_text(m[3]), match_text(q[3]))
+                       for m in map(message_line, lines[n + 1:end])):
+                return False
+        return True
 
     def opens(i: int, exact: bool) -> bool:
         j = i + 1
@@ -452,7 +468,7 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
     for k, (i, date) in enumerate(exact):
         if date > prev and longest[k] == left:
             if notes and not starts and any(exact[j][1] == date and longest[j] == left
-                                            and quoting(i, exact[j][0], ends[j]) for j in range(k + 1, len(exact))):
+                                            and quoting(i, exact[j][0]) for j in range(k + 1, len(exact))):
                 quoted.add(i)  # above the first day: a note quoting a message with its heading
                 continue
             starts[i] = prev = date
@@ -1238,9 +1254,9 @@ def _extra_lines(fm: str, have: set, owned: set) -> list:
 
 
 def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None):
-    """(text, messages added): the incoming export plus every message of the copies it lacks,
-    under name_file's name. pre_from, the copy the result replaces, keeps what it holds above its
-    first day (a note the member wrote under the heading)."""
+    """(text, messages added, whether its note got backslashes): the incoming export plus every
+    message of the copies it lacks, under name_file's name. pre_from, the copy the result replaces,
+    keeps what it holds above its first day (a note the member wrote under the heading)."""
     _, days, final = incoming.layout
     pre = list((pre_from or incoming).pre)
     by_date = {date: [[m[0], m[1], list(m[2]), list(m[3]), m[4]] for m in msgs]
@@ -1350,8 +1366,26 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     # replaced), so the replaced file's last entry stays last.
     have = {k for k, _ in _chunks(lines) if k is not None}
     lines[at:at] = [line for c in copies if c is not pre_from for line in _extra_lines(c.fm, have, owned)]
+    quotes = incoming.fields.get("type") == "imessage-chat"
+    bounds = (new_days[0][0], new_days[-1][0]) if new_days else None
+
+    def reads_back(above: list) -> bool:  # the result reads back with `above` before its first day
+        layout = parse_body(render_body(above, new_days, final, escape=True), quotes, direct, False, bounds)
+        return layout is not None and layout[0] == above
+
+    escaped = False
+    if new_days and any(DAY.fullmatch(x) for x in pre) and not reads_back(pre):
+        # Run on its own result, this script changes nothing. A member's note above the first day
+        # quoting a message with its day heading reads as a note only while that day holds the
+        # message at its time, of its side and alike its text (see day_starts); where the result's
+        # day no longer does (an export written in another time zone moves every clock time), the
+        # note's lines that read as day headings get a backslash, as a message's do (see
+        # render_body), and the file the result replaces is kept whole (see Run.chat).
+        marked = ["\\" + x if DAY.fullmatch(x) else x for x in pre]
+        if reads_back(marked):
+            pre, escaped = marked, True
     text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final, escape=True)
-    return text, added
+    return text, added, escaped
 
 
 # --- vault moves ----------------------------------------------------------------------------
@@ -1640,19 +1674,20 @@ class Run:
         order = sorted(copies + [c for c in kept_apart + [replaced] if c is not None and c.days],
                        key=lambda c: (tuple(-v for v in c.recency()), not same_path(c.path, target),
                                       c.layout is None, -c.count(), c.path.name))
-        text, added = combine(inc, order, label_file, pre_from)
+        text, added, escaped = combine(inc, order, label_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the
         # target path keeps a copy in the moved folder unless the result holds all of it: another
         # chat's file, one that does not read back exactly, one with a fuller version of a
-        # message (a note typed under it, or its text before an edit), or one whose first day's
-        # heading is also a line of a message (a note above it that may have been read as that day).
+        # message (a note typed under it, or its text before an edit), one whose first day's
+        # heading is also a line of a message (a note above it that may have been read as that
+        # day), or one whose note the result writes with a backslash (see combine).
         staged = self.stage(target, text)
         if staged is not None:
             self.replace(staged, target, keep_old=replaced is not None or (
                 same_path(target, dst) and dst.exists() and not dst_is_copy) or (
                 pre_from is not None and (holds_more(pre_from, text, inc.direct())
-                                          or pre_from.heads_twice())))
+                                          or pre_from.heads_twice() or escaped)))
         else:
             self.taken.add(path_key(target))
         # The result now holds every message of the other copies, so a copy that fails to move
