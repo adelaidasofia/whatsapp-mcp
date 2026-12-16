@@ -8,6 +8,7 @@ Every identity, name and message below is made up (555 numbers, invented ids).
 """
 from __future__ import annotations
 
+import codecs
 import datetime
 import importlib.util
 import os
@@ -908,21 +909,20 @@ def test_the_text_before_an_edit_is_kept_whole_and_a_new_spelling_keeps_no_copy(
 
 
 def test_a_message_the_bridge_could_not_read_gives_way_to_its_text(tmp_path):
-    unread = "[Undecryptable message: unavailable]"
+    unread, album = "[Undecryptable message: unavailable]", "[Unsupported message: associatedChildMessage]"
     for n, (vault_text, export_text) in enumerate([
             (unread, "[Voice note] on my way out the door"), (unread, "[Image: the blue door]"),
-            (unread, "hola, el tren salió a tiempo"), ("hola, el tren salió a tiempo", unread)]):
+            (unread, "hola, el tren salió a tiempo"), (album, "[Image: the blue door]"), (album, "[Image]")]):
         vault, scratch = folders(tmp_path / str(n))
         old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", vault_text)]})
         (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
         new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", export_text)],
                                        "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
-        read = export_text if vault_text == unread else vault_text
 
         for _ in range(2):
             export(vault, scratch, {"Pat Example.md": new})
 
-            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", read, "december"]
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", export_text, "december"]
             assert moved(vault) == []
 
 
@@ -1077,7 +1077,9 @@ def test_an_edit_that_only_adds_words_or_a_note_of_one_emoji_keeps_the_text_befo
     for n, (before, after) in enumerate([
             ("I will come to the potluck", "I will not come to the potluck"),
             ("Book the tasting menu for 5", "Book the tasting menu for 5 or 6"),
-            ("Book the tasting menu for Friday\n" + done, "Book the tasting menu for Friday")]):
+            ("Book the tasting menu for Friday\n" + done, "Book the tasting menu for Friday"),
+            ("[Image: the blue door]", "[Image: the blue door at noon]"),
+            ("[Update] the venue opens at 7", "[Update] the venue opens at 7 or 8")]):
         vault, scratch = folders(tmp_path / str(n))
         old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", before)]})
         (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
@@ -1092,18 +1094,21 @@ def test_an_edit_that_only_adds_words_or_a_note_of_one_emoji_keeps_the_text_befo
         kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
         assert kept.read_text(encoding="utf-8") == old
 
-    # A transcript arriving under a voice note holds nothing the old line lacks: no copy.
-    vault, scratch = folders(tmp_path / "voice")
-    old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", "[Voice note]")]})
-    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
-    heard = "[Voice note] the train left on time"
-    new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", heard)],
-                                   "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+    # A transcript, caption or file name added after an attachment's bare line holds nothing the
+    # old line lacks: no copy.
+    for n, (bare, added) in enumerate([("[Voice note]", "[Voice note] the train left on time"),
+                                       ("[Image]", "[Image: the blue door]"),
+                                       ("[Document]", "[Document] plan-2026.pdf")]):
+        vault, scratch = folders(tmp_path / ("bare%d" % n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", bare)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", added)],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
 
-    export(vault, scratch, {"Pat Example.md": new})
+        export(vault, scratch, {"Pat Example.md": new})
 
-    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", heard, "december"]
-    assert moved(vault) == []
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", added, "december"]
+        assert moved(vault) == []
 
 
 def _day(text: str, date: str) -> str:
@@ -1170,22 +1175,23 @@ def test_a_day_only_the_vault_holds_comes_back_in_its_own_order(tmp_path):
         assert "december" in text and moved(vault) == []
 
 
-def test_a_message_of_a_type_the_bridge_cannot_read_stands_in_for_no_other(tmp_path):
-    vault, scratch = folders(tmp_path)
-    unread = "[Unsupported message: pollCreationMessageV3]"
-    old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", "Te llamo luego")],
-                                   "2026-03-02": [(600, "Pat Example", unread)]})
-    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
-    new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", unread)],
-                                   "2026-03-02": [(600, "Pat Example", unread)],
-                                   "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+def test_a_marker_in_the_newest_export_stands_in_for_no_other_message(tmp_path):
+    for n, unread in enumerate(["[Undecryptable message: unavailable]",
+                                "[Unsupported message: pollCreationMessageV3]"]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", "Te llamo luego")],
+                                       "2026-03-02": [(600, "Pat Example", unread)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", unread)],
+                                       "2026-03-02": [(600, "Pat Example", unread)],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
 
-    for _ in range(2):
-        export(vault, scratch, {"Pat Example.md": new})
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
 
-        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
-            "hello", unread, "Te llamo luego", unread, "december"]
-        assert moved(vault) == []
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+                "hello", unread, "Te llamo luego", unread, "december"]
+            assert moved(vault) == []
 
 
 def test_a_vault_file_saved_as_latin1_doubles_no_accented_message(tmp_path):
@@ -1228,3 +1234,18 @@ def test_a_file_the_exporter_copied_since_keeps_no_copy_and_a_lost_link_keeps_on
 
             assert after + "\n" in (vault / "Pat Example.md").read_text(encoding="utf-8")
             assert moved(vault) == kept
+
+
+def test_a_vault_file_with_a_byte_order_mark_is_read_as_a_copy(tmp_path):
+    old = chat("Pat Example", PN, {"2025-05-17": [(250, "Pat Example", "may")]})
+    new = chat("Pat Example", PN, {"2026-11-01": [(600, "You", "november")]}, ts=1797500000)
+    for n, at in enumerate(["Pat Example.md", "+" + PHONE + ".md"]):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / at).write_bytes(codecs.BOM_UTF8 + old.encode("utf-8"))
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert names(vault) == ["Pat Example.md"]
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["may", "november"]
+            assert moved(vault) == ([] if at == "Pat Example.md" else [at])

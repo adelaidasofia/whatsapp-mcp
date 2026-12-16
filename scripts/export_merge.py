@@ -41,6 +41,7 @@ Runs on the system Python (3.9) with the standard library only.
 """
 from __future__ import annotations
 
+import codecs
 import datetime
 import difflib
 import errno
@@ -94,7 +95,7 @@ EXPORTER_KEYS = {
 def read_frontmatter(path: Path):
     """The frontmatter block of a markdown file, or None when it has none."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8-sig", errors="replace") as fh:  # without a byte-order mark
             head = fh.read(262144)
     except OSError:
         return None
@@ -484,6 +485,8 @@ class ChatFile:
             data = path.read_bytes()
         except OSError:
             return None
+        if data.startswith(codecs.BOM_UTF8):
+            data = data[len(codecs.BOM_UTF8):]  # a byte-order mark some editors add, like "\r\n"
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
@@ -667,16 +670,17 @@ def _text(message) -> str:
 
 
 def likeness(a, b) -> float:
-    """How alike two messages sent the same minute by the same side are: 0 when they are two
-    messages. One whose first line is the other's whole text, with lines added under it, is
-    the same message too (a note written under it). A message that did not decrypt is any
-    message, the least alike: it may still arrive with its text. One of a type the bridge cannot
-    read is only itself: the bridge keeps that marker for good."""
+    """How alike two messages sent the same minute by the same side are, a ours and b the copy's:
+    0 when they are two messages. One whose first line is the other's whole text, with lines added
+    under it, is the same message too (a note written under it). The copy's marker for a message
+    the bridge could not read (see is_placeholder) is any message of ours, the least alike: the
+    bridge turns that marker into the message once it decrypts or a history sync decodes it, and
+    never a message into a marker. So a marker of ours is only itself."""
     x, y = _text(a), _text(b)
-    if x != y and (UNSUPPORTED.fullmatch(x) or UNSUPPORTED.fullmatch(y)):
-        return 0.0
-    if x != y and (UNDECRYPTABLE.fullmatch(x) or UNDECRYPTABLE.fullmatch(y)):
+    if x != y and is_placeholder(b):
         return 0.01
+    if x != y and is_placeholder(a):
+        return 0.0
     head = match_text(a[2][0])
     first = (bool(head) and len(a[2]) != len(b[2]) and head == match_text(b[2][0])
              and head in (x, y))
@@ -713,10 +717,12 @@ VAULT_LINK = re.compile(r"!?\[\[Attachments/(?:[^\]/|]{8}-)?([^\]/|]*)\]\]")
 
 def renders(old: str, new: str) -> bool:
     """new, a line of a newer export, shows all that old, the same line of an older one, shows:
-    the same text; an attachment line spelled as another exporter version spells it, or with a
-    transcript or caption added ("[document: a.pdf]" and "[document] [a.pdf]", "[Voice note]" and
-    "[Voice note] on my way"); or a file it named, linked or shown now that the exporter has
-    copied it into the vault ("[file: a.pdf]" and "[file: [[Attachments/1a2b3c4d-a.pdf]]]")."""
+    the same text; an attachment line spelled as another exporter version spells it ("[document:
+    a.pdf]" and "[document] [a.pdf]"); the bare line an exporter writes for an attachment, with a
+    transcript, caption or file name added after it ("[Voice note]" and "[Voice note] on my way",
+    "[Image]" and "[Image: the blue door]"), never words added after a caption or other text; or
+    a file it named, linked or shown now that the exporter has copied it into the vault ("[file:
+    a.pdf]" and "[file: [[Attachments/1a2b3c4d-a.pdf]]]")."""
     if old == new:
         return True
     unlinked = VAULT_LINK.sub(r"\1", new)
@@ -724,8 +730,14 @@ def renders(old: str, new: str) -> bool:
         return True
     if bracket_kind(old) and bracket_kind(old) == bracket_kind(new):
         a, b = attachment_words(old), attachment_words(new)
-        return b[:len(a)] == a
+        return a == b or (tuple(a) in BARE_ATTACHMENTS and b[:len(a)] == a)
     return False
+
+
+# The words of the line an exporter writes for an attachment with no transcript, caption or file
+# name (the bridge's renderMessageText; the iMessage exporter's "[Voice note]").
+BARE_ATTACHMENTS = {("voice", "note"), ("audio",), ("image",), ("video",), ("document",),
+                    ("sticker",), ("location",), ("contact",)}
 
 
 def attachment_words(text: str) -> list:
@@ -820,12 +832,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     for c in copies:
         theirs = timeline(c.days, direct)
         shift = time_shift(ours, theirs)
-        missing, pairs = compare(ours, theirs, shift)
-        filled = 0
-        for mine, copy_msg in pairs:
-            if is_placeholder(mine) and not is_placeholder(copy_msg):
-                mine[2] = list(copy_msg[2])  # a message the bridge could not read, as the copy has it
-                filled += 1
+        missing, _ = compare(ours, theirs, shift)
         fresh = set()  # days only this copy holds: they come back in its own order, as it holds them
         for t, _, _, m in missing:
             t += shift
@@ -839,7 +846,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
                 j -= 1
             msgs.insert(j, msg)
             added += 1
-        if missing or filled:
+        if missing:
             ours = flat()
 
     label = name_file.display()
