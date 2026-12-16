@@ -99,10 +99,12 @@ EXPORTER_KEYS = set().union(*OWNED_KEYS.values())  # an export of another type
 # ":" and a space or the line's end, outside any value an earlier line left open. Any other line
 # belongs to the entry above it: an item, a line of a block of text, a value continued on the next
 # line.
-KEY_LINE = re.compile(r"""(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s#'"\[\]{},&*!|>%@`?:-].*?))[ \t]*:(?:[ \t]|$)""")
+KEY_LINE = re.compile(r"""(?:[&!]\S*[ \t]+)*(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|((?:[^\s#'"\[\]{},&*!|>%@`?:-]|[?:-](?=\S)).*?))[ \t]*:(?:[ \t]|$)""")
 # Where a line's value starts: past the indentation, a list item's "- " and a key with its ":"
-# (group 1, empty when the line has neither), then any anchor or tag.
-VALUE_START = re.compile(r"""[ \t]*((?:-[ \t]+)*(?:(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s#'"\[\]{},&*!|>%@`?:-].*?)[ \t]*:(?:[ \t]+|$))?)(?:[&!]\S*[ \t]+)*""")
+# (group 1, empty when the line has neither; the key, from any anchor or tag before it, is group
+# "key"), then any anchor or tag.
+ANCHORS = re.compile(r"^(?:[&!]\S*(?:[ \t]+|$))*")
+VALUE_START = re.compile(r"""[ \t]*((?:-(?:[ \t]+|$))*(?P<key>(?:[&!]\S*[ \t]+)*(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?:[^\s#'"\[\]{},&*!|>%@`?:-]|[?:-](?=\S)).*?)[ \t]*:(?:[ \t]+|$))?)(?:[&!]\S*[ \t]+)*""")
 
 
 # --- frontmatter and identity ---------------------------------------------------------------
@@ -891,44 +893,87 @@ def _key(line: str):
 def _opened(lines: list) -> list:
     """For each frontmatter line, whether it belongs to a value an earlier line left open: a quoted
     text or a bracketed list not yet closed, or a block of text ("|", ">") whose lines are indented
-    under it. Such a line is that value's, whatever it looks like (a key, a comment)."""
-    out, stack, node, block = [], "", False, None
-    for line in lines:
+    under it. Such a line is that value's, whatever it looks like (a key, a comment). A value that
+    never closes (a typo: YAML reads none of the frontmatter) holds no line but its own."""
+    out, start = [], 0
+    while start < len(lines):
+        part, open_at = _opened_from(lines[start:])
+        if open_at is None:
+            return out + part
+        out += part[:open_at + 1]
+        start = len(out)
+    return out
+
+
+def _opened_from(lines: list):
+    """(_opened's answer for lines, the line where a value began that is still open at the end, or
+    that closes lines below with more text after it, or None).
+
+    A value belongs to the key or list item that starts it, at column `col`: a block of text
+    ("|", ">") or a plain text holds the lines below indented past col. A plain text's lines are
+    text to YAML, whatever they hold (a "- " or a quote), so they open nothing."""
+    out, stack, node, block, open_at, expect, plain = [], "", False, None, None, None, None
+    for n, line in enumerate(lines):
         indent = len(line) - len(line.lstrip(" \t"))
         if block is not None and (not line.strip() or indent > block):
             out.append(True)
             continue
+        if plain is not None and (not line.strip() or indent > plain and line.lstrip()[:1] != "#"):
+            out.append(False)
+            continue
         out.append(bool(stack))
-        block, i = None, 0
+        block, plain, i, ended = None, None, 0, False
+        col = indent
         if not stack:
             m = VALUE_START.match(line)
             i, node = m.end(), bool(m.group(1))
+            if m.group("key") is not None:
+                col = m.start("key")
+            elif node:
+                col = line.rindex("-", 0, m.end(1))  # the last list item's dash
+            elif expect is not None:
+                if not line.strip() or line[i:i + 1] == "#":
+                    continue  # a blank or comment line between a key and its value
+                node, col = indent > expect, expect  # the key's value, on a line of its own
+            rest = ANCHORS.sub("", line[i:]).strip()  # an anchor or tag, its value below
+            expect = col if node and rest[:1] in ("", "#") else None
         while i < len(line):
-            ch, top = line[i], stack[-1:]
+            ch, top, was_ended = line[i], stack[-1:], ended
+            if ch not in " \t":
+                ended = False
             if top in ('"', "'"):
                 if ch == "\\" and top == '"' or top == "'" and line.startswith("''", i):
                     i += 1
                 elif ch == top:
-                    stack, node = stack[:-1], False
+                    stack, node, ended = stack[:-1], False, True
+                    rest = line[i + 1:].strip()
+                    if not stack and open_at is not None and open_at < n and rest[:1] not in ("", "#"):
+                        return out, open_at  # text after a quote closed lines below: YAML reads none
             elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
                 break
             elif node and ch in "\"'":
                 stack += ch
             elif node and not stack and ch in "|>":
-                block = indent
+                block = col
                 break
             elif ch in "[{" and (node or stack):
                 stack, node = stack + ("]" if ch == "[" else "}"), True
             elif ch == top:
-                stack, node = stack[:-1], False
-            elif stack and (ch == "," or ch == ":" and line[i + 1:i + 2] in ("", " ", "\t")):
+                stack, node, ended = stack[:-1], False, True
+            elif stack and (ch == "," or ch == ":" and (was_ended or line[i + 1:i + 2] in ("", " ", "\t"))):
                 node = True
             elif ch not in " \t":
                 if not stack:
+                    if node and expect is None:  # not an anchor or tag with its value below
+                        plain = col  # a plain text, which lines indented past col continue
                     break
                 node = False
             i += 1
-    return out
+            if not stack:
+                open_at = None
+            elif open_at is None:
+                open_at = n
+    return out, open_at
 
 
 def _chunks(lines: list) -> list:
@@ -954,7 +999,7 @@ def _extra_lines(fm: str, have: set, owned: set) -> list:
     for key, part in _chunks(fm.split("\n")):
         part = [line for line in part if line.strip()]
         m = re.match(r"([A-Za-z_][\w-]*):[ \t]*([^\s|>&*!%@`].*)$", part[0]) if len(part) == 1 else None
-        if m and key not in owned and key not in have and not _opened(part + [""])[1]:
+        if m and key not in owned and key not in have and _opened_from(part + [""])[1] is None:
             out.append(part[0])
             have.add(key)
     return out
@@ -1130,8 +1175,9 @@ class Mover:
 
 
 def copy_file(src: Path, dst: Path) -> None:
-    """A copy of src at dst with its text, dates and Finder tags, never its flags: a copy of a file
-    locked in Finder would be locked too, and could not be taken back or put in place."""
+    """A copy of src at dst with its text and dates (on macOS not its Finder tags, which shutil
+    leaves behind), never its flags: a copy of a file locked in Finder would be locked too, and
+    could not be taken back or put in place."""
     shutil.copy2(src, dst)
     if getattr(os.stat(dst), "st_flags", 0):
         os.chflags(dst, 0)

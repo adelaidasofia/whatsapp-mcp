@@ -1968,3 +1968,137 @@ def test_a_name_holding_a_colon_never_moves_into_a_line(tmp_path):
         assert 'contact: "Pat: Example"' in (vault / "Pat_ Example.md").read_text(encoding="utf-8").split("\n")
         assert [(who, t) for _, _, who, t in messages(vault / "Pat_ Example.md")] == [
             ("Pat", "Example: january"), ("…", "a line from february"), ("You", "december")]
+
+
+OLD_DAY = {"2025-06-01": [(600, "Pat Example", "a line from june 2025")]}
+MARCH_DAY = {"2026-03-01": [(600, "Pat Example", "a line from march")]}
+DECEMBER_DAY = {"2026-12-15": [(1200, "Pat Example", "a line from december")]}
+JUNE_BODY = "## 2025-06-01\n\n**10:00 AM** Pat Example: a line from june 2025\n\n"
+MARCH_BODY = "## 2026-03-01\n\n**10:00 AM** Pat Example: a line from march"
+LATER_BODY = MARCH_BODY + "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: a line from december"
+
+
+def wrapped_imessage(count: int, body: str) -> str:
+    """An iMessage chat file as the exporter's YAML library writes it, holding two texts of the
+    member's that it wraps at 80 columns right before " - ": one holding "'", with a later line
+    that ends in "'", and one holding '"' that no line closes."""
+    return ("---\nabout: Lunch with Lee Example, we talked about the long trip" + "!" * 21
+            + "\n  - 'book flights first, then the hotel\nchat_guids:\n- iMessage;-;+15555550100\n"
+            "chat_note: the Examples'\ncontact: Pat Example\nkind: direct\nlast_message_ts: 1797000000\n"
+            f"message_count: {count}\nsummary: Called Pat Example about the long trip" + "!" * 19
+            + ', and we agreed\n  - "book flights first, then the hotel\ntype: imessage-chat\n---\n\n'
+            + body)
+
+
+def test_a_members_text_the_exporter_wraps_onto_a_dash_line_stays_text(tmp_path):
+    # YAML reads the line a text is wrapped onto as more of that text, whatever it starts with: a
+    # "- " and a quote mark there open nothing, whether a later line ends in that mark or none
+    # does. The chat keeps its file and every message.
+    vault, scratch = imessage_folders(tmp_path)
+    (vault / "Pat Example.md").write_bytes(wrapped_imessage(2, JUNE_BODY + MARCH_BODY).encode("utf-8"))
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": wrapped_imessage(2, LATER_BODY)})
+
+        assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == wrapped_imessage(
+            3, JUNE_BODY + LATER_BODY)
+
+
+def test_a_members_line_is_read_as_yaml_reads_it(tmp_path):
+    # Compact JSON (no space after a colon) holding " #", a key that starts with "-", and a quoted
+    # text that starts on a line of its own (after an anchor, too) and goes on at the start of the
+    # next: each is the member's, read as YAML reads it, kept once where they typed it. The
+    # exporter's entries around them take the export's values, and the chat keeps every message.
+    vault, scratch = folders(tmp_path / "whatsapp")
+    json_line, dash_key = 'src: {"app":"Chat #2"}', "-reviewed-by-hand: yes"
+    tail = ["bio:", '  "line one of a block', 'jid: item from a hand edit"', "notes: &n",
+            '  "line two of a block', 'last_message: item from a hand edit"', "rating: 5"]
+
+    def typed(text):
+        return text.replace("---\ntype:", "---\n%s\ntype:" % dash_key, 1).replace(
+            'chat_type: "direct"', json_line + '\nchat_type: "direct"', 1)
+
+    (vault / "Pat Example.md").write_bytes(typed(chat(
+        "Pat Example", PN, dict(OLD_DAY, **MARCH_DAY), ts=1795000000, extra=tail)).encode("utf-8"))
+    new = chat("Pat Example", PN, dict(MARCH_DAY, **DECEMBER_DAY), ts=1797500000,
+               extra=bridge_carried([dash_key, json_line] + tail))
+    expected = typed(chat("Pat Example", PN, dict(OLD_DAY, **MARCH_DAY, **DECEMBER_DAY), ts=1797500000,
+                          extra=tail))
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == expected
+
+    vault, scratch = imessage_folders(tmp_path / "imessage")
+    typed = ('---\nabout: {"app":"Chat #2"}\nchat_guids:\n- iMessage;-;+15555550100\ncontact: Pat Example\n'
+             "kind: direct\nlast_message_ts: %d\nmessage_count: %d\ntype: imessage-chat\n"
+             "-reviewed-by-hand: yes\n---\n\nA remark kept above the first day.\n\n")
+    (vault / "Pat Example.md").write_bytes((typed % (1795000000, 2) + JUNE_BODY + MARCH_BODY).encode("utf-8"))
+    # The iMessage exporter's own rewrite: its YAML library reads the member's values and writes
+    # them its way, sorted among its own keys.
+    rewritten = ("---\n-reviewed-by-hand: true\nabout:\n  app: 'Chat #2'\nchat_guids:\n"
+                 "- iMessage;-;+15555550100\ncontact: Pat Example\nkind: direct\nlast_message_ts: 1797500000\n"
+                 "message_count: 2\ntype: imessage-chat\n---\n\n" + LATER_BODY)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": rewritten})
+
+        assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == typed % (
+            1797500000, 3) + JUNE_BODY + LATER_BODY
+
+    yaml = pytest.importorskip("yaml")
+    values = yaml.safe_load(expected.split("---\n")[1])
+    assert values["src"] == {"app": "Chat #2"} and values["-reviewed-by-hand"] is True
+    assert values["bio"] == "line one of a block jid: item from a hand edit" and values["jid"] == PN
+    assert values["notes"] == "line two of a block last_message: item from a hand edit"
+    assert values["last_message"] == datetime.date(2026, 12, 15)
+    assert values["message_count"] == 3 and values["rating"] == 5
+    values = yaml.safe_load((vault / "Pat Example.md").read_text(encoding="utf-8").split("---\n")[1])
+    assert values["about"] == {"app": "Chat #2"} and values["chat_guids"] == ["iMessage;-;+15555550100"]
+    assert values["-reviewed-by-hand"] is True and values["message_count"] == 3
+
+
+def test_a_quote_a_typo_leaves_open_never_hides_the_chat(tmp_path):
+    # YAML reads no frontmatter holding a quote that never closes, but the exporters read it line
+    # by line, so the export lands on it. The merge reads that line on its own too: the chat keeps
+    # its file, its fuller name and every message, and the typo stays where the member typed it.
+    # A typo in another copy is never carried into the result.
+    typo = 'note: "call back with the times'
+    shorter = {d: [(m, "Pat", t) for m, _, t in v] for d, v in dict(MARCH_DAY, **DECEMBER_DAY).items()}
+    every = ["a line from december", "a line from june 2025", "a line from march"]
+
+    def typed(text):
+        return text.replace("---\ntype:", "---\n%s\ntype:" % typo, 1)
+
+    vault, scratch = folders(tmp_path / "daily")
+    (vault / "Pat Example.md").write_bytes(
+        typed(chat("Pat Example", PN, dict(OLD_DAY, **MARCH_DAY), ts=1795000000)).encode("utf-8"))
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, dict(MARCH_DAY, **DECEMBER_DAY),
+                                                       ts=1797500000, extra=[typo])})
+
+        assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == typed(chat(
+            "Pat Example", PN, dict(OLD_DAY, **MARCH_DAY, **DECEMBER_DAY), ts=1797500000))
+
+    for n, (fuller, other) in enumerate(((typo, None), (None, 'mood: "open to a call'))):
+        vault, scratch = folders(tmp_path / ("named%d" % n))
+        text = chat("Pat Example", PN, dict(OLD_DAY, **MARCH_DAY), ts=1795000000)
+        (vault / "Pat Example.md").write_bytes((typed(text) if fuller else text).encode("utf-8"))
+        extra = [other] if other else []
+        (vault / "Pat.md").write_bytes(chat("Pat", LID, {"2026-03-01": shorter["2026-03-01"]}, aliases=[PN],
+                                            ts=1796000000, extra=extra).encode("utf-8"))
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat.md": chat("Pat", LID, shorter, aliases=[PN], ts=1797500000,
+                                                   extra=extra)})
+
+            result = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat.md"]
+            assert sorted(t for *_, t in messages(vault / "Pat Example.md")) == every
+            assert (result.split("\n")[1] == typo) == bool(fuller) and "mood" not in result
