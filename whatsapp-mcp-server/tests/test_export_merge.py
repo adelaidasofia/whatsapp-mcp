@@ -2438,6 +2438,49 @@ def test_an_earlier_copy_the_bridge_numbered_the_chat_away_from_is_the_chats(tmp
             text = (vault / "Pat Example.md").read_text(encoding="utf-8")
 
 
+def test_a_file_at_the_name_that_shares_no_message_with_the_chat_stays_apart(tmp_path):
+    # The bridge writes the chat under its name with the number added and leaves the file at the
+    # name as it was; that file shares the phone number with the chat but holds none of its
+    # messages. It may be another chat: the person's LID chat that the database does not hold yet
+    # (or holds under the export's minimum), which takes its file back once it is exported, or the
+    # chat a number's earlier owner had, when the new owner's chat takes the name saved for that
+    # number. Both stay apart, and no line ends up in two files.
+    numbered = "Pat Example (+%s).md" % PHONE
+    vault, scratch = folders(tmp_path / "later")
+    old = chat("Pat Example", LID, dict(OLD_DAY, **MARCH_DAY), ts=1795000000)
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    phone_chat = chat("Pat Example", PN, {"2026-12-14": [(600, "Pat Example", "a phone line")]}, ts=1797400000)
+    export(vault, scratch, {numbered: phone_chat})
+
+    assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
+    assert (vault / "Pat Example.md").read_text(encoding="utf-8") == old
+    assert [t for *_, t in messages(vault / numbered)] == ["a phone line"]
+    # The LID chat comes into the database, not linked to the phone chat, holding the March line
+    # again; the bridge numbers it beside the phone chat.
+    lid_chat = chat("Pat Example", LID, dict(MARCH_DAY, **DECEMBER_DAY), ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example (%s).md" % LID: lid_chat})
+
+        assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+            "a line from june 2025", "a line from march", "a line from december"]
+        assert [t for *_, t in messages(vault / numbered)] == ["a phone line"]
+
+    vault, scratch = folders(tmp_path / "recycled")
+    earlier = chat("Pat Example", "99990000555566@lid", {
+        "2026-03-01": [(600, "Pat Example", "a line from the number's earlier owner")]}, ts=1795000000)
+    (vault / "Pat Example.md").write_bytes(earlier.encode("utf-8"))
+    new_owner = chat("Pat Example", PN, {
+        "2026-12-15": [(1000, "You", "a first line to the number's new owner")]}, ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {numbered: new_owner})
+
+        assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == earlier
+        assert [(who, t) for *_, who, t in messages(vault / numbered)] == [
+            ("You", "a first line to the number's new owner")]
+
+
 def test_an_older_copy_of_another_chat_at_the_name_is_never_taken_in(tmp_path):
     # A person's LID chat and phone-number chat, not linked, carry the same name and phone, so the
     # bridge adds each one's id to the name. The LID chat's file has its numbered name already and

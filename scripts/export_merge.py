@@ -621,6 +621,20 @@ def time_shift(ours: list, theirs: list) -> int:
     return best
 
 
+def shares_message(copy: ChatFile, inc: ChatFile) -> bool:
+    """The copy holds a message the export holds too: the same side and text at the same minute,
+    or at the gap a copy written in another time zone shows. A file no read finds a message in
+    shares none."""
+    if not copy.days or not inc.days:
+        return False
+    direct = inc.direct()
+    ours = timeline(inc.days, direct)
+    theirs = timeline(copy.days, direct)
+    shift = time_shift(ours, theirs)
+    mine = {(t, side, text) for t, side, text, _ in ours}
+    return any((t + shift, side, text) in mine for t, side, text, _ in theirs)
+
+
 def missing_from(ours: list, theirs: list, shift: int) -> list:
     """The copy's messages we do not hold (see compare)."""
     return compare(ours, theirs, shift)[0]
@@ -1317,14 +1331,18 @@ class Run:
 
     def left_at_own_name(self, rel: Path, inc: ChatFile, index: dict) -> set:
         """The file at the chat's own name, when the exporter wrote the chat under that name with a
-        number added and left that file as it was. The WhatsApp bridge numbers a chat when the file
-        at its name is none of the chats it exports (it moves its own chats' files to their names
-        before it writes), so that file, when it shares an id or the phone number with the chat, is
-        an earlier copy of it: one keyed by an id the database does not know as this chat's, as
-        after a re-pair that knows the person by phone number only. The bridge leaves a chat's file
-        where it is when another file has that chat's name already, so a file holding a chat id
-        that another vault file holds, one that is no copy of this chat, may be an older copy of
-        that other chat: it is left alone."""
+        number added, left that file as it was, and that file holds a message the chat holds too.
+        The WhatsApp bridge numbers a chat when the file at its name is none of the chats it
+        exports (it moves its own chats' files to their names before it writes). Such a file that
+        shares an id or the phone number with the chat and holds one of its messages is an earlier
+        copy of it: one keyed by an id the database does not know as this chat's, as after a
+        re-pair that knows the person by phone number only. Without a shared message it may be
+        another chat: the person's other chat that this run does not export (under the minimum, or
+        not yet in the database), which takes its file back once it does, or the chat a number's
+        earlier owner had when the new owner's chat takes the name saved for that number. The
+        bridge leaves a chat's file where it is when another file has that chat's name already,
+        so a file holding a chat id that another vault file holds, one that is no copy of this
+        chat, may be an older copy of that other chat: it is left alone."""
         plain = numbered_from(rel.stem)
         if not plain or name_words(plain) != name_words(inc.display()):
             return set()
@@ -1337,7 +1355,8 @@ class Run:
         for p, ident in index.items():
             if path_key(p) not in (own, found) and ident[1] & ids and not copy_strength(ident, inc.identity):
                 return set()
-        return {found}
+        copy = ChatFile.read(v)
+        return {found} if copy is not None and shares_message(copy, inc) else set()
 
     def at_own_path(self, src: Path, rel: Path, inc) -> None:
         """No combining: the export lands at its own path when that path is free or holds fewer
