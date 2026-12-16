@@ -88,8 +88,8 @@ NEEDS_ESCAPE = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f%s]" % "".join(
 EXPORTER_KEYS = {
     "type", "contact", "phone", "jid", "alias_jids", "chat_type", "message_count", "first_message",
     "last_message", "last_message_ts", "last_transcript_ts", "last_sync", "participants_count",
-    "kind", "service", "chat_guid", "chat_guids", "chat_rowid", "chat_rowids", "phones", "emails",
-    "participants",
+    "kind", "service", "chat_guid", "chat_guids", "chat_rowid", "chat_rowids", "phones", "email",
+    "emails", "participants",
 }
 
 
@@ -693,13 +693,20 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x, s == "You"), offset)
     across = defaultdict(Counter)  # the copy's label -> the labels of ours its lines paired with
+    back = defaultdict(Counter)  # our label -> the copy's labels its lines paired with
     for j, i in partner.items():
         across[theirs[j][1]][ours[i][1]] += 1
+        back[ours[i][1]][theirs[j][1]] += 1
     alias = {}
     for side, got in across.items():
         others = [s for s in got if s != side]
-        if (len(others) == 1 and got[others[0]] > got[side]
-                and bool(MEMBER_ID.fullmatch(side)) != bool(MEMBER_ID.fullmatch(others[0]))):
+        if len(others) != 1 or bool(MEMBER_ID.fullmatch(side)) == bool(MEMBER_ID.fullmatch(others[0])):
+            continue
+        # More of its lines pair across than with itself; or ours holds that member under both
+        # labels (the bridge stores a sender's name with each message, so history records stored
+        # without a push name carry the id) and our lines under the other one pair with no other
+        # label of the copy, on two lines or more.
+        if got[others[0]] > got[side] or (got[others[0]] >= 2 and set(back[others[0]]) <= {side, others[0]}):
             alias[side] = others[0]
     for offset in [0] + offsets:
         same_minute(lambda j, o=offset: (o,))
@@ -871,6 +878,33 @@ def _extra_lines(fm: str, have: set) -> list:
     return out
 
 
+def _entry_end(lines: list, i: int) -> int:
+    """Where the frontmatter entry starting at lines[i] ends: after the lines its value spans (an
+    item per line, a block of text, blank lines inside one)."""
+    j = i + 1
+    while j < len(lines):
+        k = j
+        while k < len(lines) and not lines[k].strip():
+            k += 1
+        if k < len(lines) and lines[k][:1] in (" ", "\t", "-"):
+            j = k + 1
+        else:
+            break
+    return j
+
+
+def _entries(fm: str) -> list:
+    """(key, text) of every frontmatter entry the exporters do not own, each with the lines its
+    value spans, first one of a key only."""
+    out, seen, lines = [], set(), (fm or "").split("\n")
+    for i, line in enumerate(lines):
+        m = re.match(r"^([A-Za-z_][\w-]*):", line)
+        if m and m.group(1) not in EXPORTER_KEYS and m.group(1) not in seen:
+            seen.add(m.group(1))
+            out.append((m.group(1), "\n".join(lines[i:_entry_end(lines, i)])))
+    return out
+
+
 def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None):
     """(text, messages added): the incoming export plus every message of the copies it lacks,
     under name_file's name. pre_from, the copy the result replaces, keeps what it holds above its
@@ -903,8 +937,6 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
             t += shift
             date = datetime.date.fromordinal(t // 1440).isoformat()
             msg = [t % 1440, m[1], list(m[2]), list(m[3]), m[4]]
-            if relabel and msg[1] != "You" and fuller_name(label, msg[1]):
-                msg[1] = label  # an older copy's shorter form of the chat's name ("Pat E.")
             if date not in by_date and own_order:
                 fresh.add(date)
             msgs = by_date.setdefault(date, [])
@@ -918,12 +950,14 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
 
     renamed = name_file is not incoming and label != incoming.display()
     if relabel:
-        # The other person's lines carry the chat's name, never a placeholder, an unknown label
-        # or the shorter name the chat was just renamed from.
+        # The other person's lines carry the chat's name, never a placeholder, an unknown label,
+        # the shorter name the chat was just renamed from or another shorter form of its name
+        # ("Pat E." of "Pat Example").
         short = incoming.display() if renamed else None
         for msgs in by_date.values():
             for m in msgs:
-                if m[1] != "You" and (not is_real_name(m[1]) or m[1] == short):
+                if m[1] != "You" and (not is_real_name(m[1]) or m[1] == short
+                                      or fuller_name(label, m[1])):
                     m[1] = label
     if renamed or (pre_from is not None and pre_from is not incoming):
         pre = [HEADING.sub(lambda h: h.group(1) + label, line, count=1) for line in pre]
@@ -940,9 +974,21 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     last = max([incoming.last_ts()] + [c.last_ts() for c in copies])
     if last > incoming.last_ts():
         _set_line(lines, "last_message_ts", last)
+    if pre_from is not None:
+        # The file the result replaces keeps its own entries for the keys the exporters do not
+        # write, whole and as written: the exporter carries them only from the file at its own path
+        # (another copy, which goes to the moved folder whole), the WhatsApp one without the lines
+        # a value spans, the iMessage one rewriting a list an item per line.
+        for key, entry in _entries(pre_from.fm):
+            at = next((i for i, ln in enumerate(lines) if re.match(r"^%s:" % re.escape(key), ln)), None)
+            if at is None:
+                lines += entry.split("\n")
+            else:
+                lines[at:_entry_end(lines, at)] = entry.split("\n")
     have = {m.group(1) for m in (re.match(r"^([A-Za-z_][\w-]*):", ln) for ln in lines) if m}
-    for c in sorted(copies, key=lambda c: c is not pre_from):  # the file replaced keeps its values
-        lines += _extra_lines(c.fm, have)
+    for c in copies:
+        if c is not pre_from:
+            lines += _extra_lines(c.fm, have)
     text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final)
     return text, added
 
@@ -1158,7 +1204,9 @@ class Run:
                 return False
             return mine is None or fuller_name(c.display(), inc.display())
 
-        better = [c for c in copies if better_name(c)]
+        # A copy that does not read back exactly may name the chat too: the result then takes its
+        # path, and it keeps a copy in the moved folder (see replaced).
+        better = [c for c in copies + unreadable if better_name(c)]
         # Never a shorter form of a name another of them has ("Pat E." of "Pat Example").
         better = [c for c in better if not any(fuller_name(o.display(), c.display()) for o in better)]
         name_file = max(better, key=lambda c: (c.last_ts(), c.count(), c.path.name)) if better else inc

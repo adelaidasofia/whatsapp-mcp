@@ -1614,6 +1614,139 @@ def test_a_group_member_labelled_by_id_in_one_copy_is_one_sender(tmp_path):
             assert at_1140(vault) == want, n
 
 
+def test_a_group_member_labelled_both_ways_in_one_export_is_one_sender(tmp_path):
+    # The bridge keeps a sender's name with each message, so one export can label a member by an
+    # id on one day (history stored without a push name) and by name on another, where an older
+    # copy names them throughout. A message with another version in that copy is still one
+    # message, when fewer of the lines both copies hold are under the id, and when as many are.
+    group = "120363000000000001@g.us"
+    pat_id = "Unknown member 1a2b3c"
+
+    def group_chat(days, ts):
+        return chat("Group Example", group, days, phone=None, chat_type="group", ts=ts)
+
+    def lines(day, who, n):
+        return [(600 + k, who, "%s group line number %d" % (day, k)) for k in range(n)]
+
+    n = 0
+    for old_text, new_text in ((MARKERS[0], "I will send the receipt this afternoon"),
+                               ("I will send the receipt this afternoon\nask Pat again",
+                                "I will send the receipt this afternoon"),
+                               ("[Voice note]", "[Voice note] on my way now"),
+                               ("Meet me at five by the side gate", "Meet me at six by the side gate")):
+        for by_id, by_name in ((2, 3), (2, 2)):
+            n += 1
+            vault, scratch = folders(tmp_path / str(n))
+            old = {"2026-11-18": lines("first", "Pat Example", by_id) + [(700, "Pat Example", old_text)],
+                   "2026-11-19": lines("second", "Pat Example", by_name)}
+            new = {"2026-11-18": lines("first", pat_id, by_id) + [(700, pat_id, new_text)],
+                   "2026-11-19": lines("second", "Pat Example", by_name),
+                   "2026-12-01": [(600, "You", "december")]}
+            (vault / "Group Example.md").write_bytes(group_chat(old, 1796000000).encode("utf-8"))
+
+            for _ in range(2):
+                export(vault, scratch, {"Group Example.md": group_chat(new, 1797500000)})
+
+                assert [(who, t) for d, clk, who, t in messages(vault / "Group Example.md")
+                        if (d, clk) == ("2026-11-18", "11:40 AM")] == [(pat_id, new_text)], n
+
+
+def test_the_file_a_result_replaces_keeps_its_values_over_the_ones_the_export_carries(tmp_path):
+    # The exporter carries the keys it does not write from the file at its own path ("Pat.md").
+    # When the result goes to another copy's path ("Pat Example.md", the fuller name), that file
+    # keeps its own values, a key only it has too, whichever copy is newer; "Pat.md" goes to the
+    # moved folder whole, with its own.
+    shared = {"2026-02-05": [(600, "Pat Example", "a shared line from february"),
+                             (610, "You", "a shared reply from february")]}
+    carried = ["tags: [work]", "rating: 5"]
+    new = chat("Pat", LID, dict(shared, **{"2026-12-01": [(600, "Pat", "december")]}), aliases=[PN],
+               ts=1797500000, extra=carried)
+    for n, (target_ts, own_ts) in enumerate(((1795000000, 1796000000), (1796000000, 1795000000))):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, shared, ts=target_ts, extra=[
+            "tags: [family]", "aliases: [Patty]"]).encode("utf-8"))
+        (vault / "Pat.md").write_bytes(chat("Pat", PN, shared, ts=own_ts, extra=carried).encode("utf-8"))
+        kept = (vault.parent.parent / "⚙️ Meta" / "Export merge moved" / datetime.date.today().isoformat()
+                / vault.name)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat.md": new})
+
+            fm = (vault / "Pat Example.md").read_text(encoding="utf-8").split("\n---\n")[0].split("\n")
+            assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat.md"]
+            assert {"tags: [family]", "aliases: [Patty]", "rating: 5"} <= set(fm) and "tags: [work]" not in fm
+            assert set(carried) <= set((kept / "Pat.md").read_text(encoding="utf-8").split("\n"))
+
+
+def test_a_list_written_an_item_per_line_stays_whole(tmp_path):
+    # A member's list written an item per line: the WhatsApp exporter carries its key without the
+    # items ("tags:"), and the iMessage one rewrites a list ("[a, b]") an item per line. Either way
+    # the file keeps its own entry, whole, with no item line left behind under it.
+    vault, scratch = folders(tmp_path / "whatsapp")
+    items = ["tags:", "  - first topic", "  - second topic"]
+    march = {"2026-03-01": [(600, "Pat Example", "a line from march")]}
+    both = dict(march, **{"2026-12-15": [(1200, "Pat Example", "a line from december")]})
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, march, ts=1795000000, extra=items).encode("utf-8"))
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, both, extra=["tags:"])})
+
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == chat("Pat Example", PN, both, extra=items)
+
+    vault, scratch = imessage_folders(tmp_path / "imessage")
+    body = "## 2026-03-01\n\n**10:00 AM** Pat Example: a line from march"
+    later = body + "\n\n## 2026-12-15\n\n**08:00 PM** Pat Example: a line from december"
+    flow = "kind: direct\ntopics: [first topic, second topic]\n"
+    (vault / "Pat Example.md").write_bytes(pat_imessage(1, body).replace("kind: direct\n", flow).encode("utf-8"))
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": pat_imessage(2, later).replace(
+            "kind: direct\n", "kind: direct\ntopics:\n- first topic\n- second topic\n")})
+
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == pat_imessage(2, later).replace(
+            "kind: direct\n", flow)
+
+
+def test_a_copy_that_does_not_read_back_exactly_can_still_name_the_chat(tmp_path):
+    # The fuller name is on a file whose layout no longer reads back exactly (a blank line taken
+    # out by hand). The chat still takes that name and that file's values, and the file is kept
+    # whole in the moved folder.
+    vault, scratch = folders(tmp_path)
+    shared = {"2026-02-05": [(600, "Pat Example", "a shared line from february"),
+                             (610, "You", "a shared reply from february")]}
+    odd = chat("Pat Example", PN, shared, ts=1795000000, extra=["tags: [family]"]).replace(
+        "\n\n**10:00 AM**", "\n**10:00 AM**", 1)
+    (vault / "Pat Example.md").write_bytes(odd.encode("utf-8"))
+    (vault / "Pat.md").write_bytes(chat("Pat", PN, shared, ts=1796000000).encode("utf-8"))
+    new = chat("Pat", LID, dict(shared, **{"2026-12-01": [(600, "Pat", "december")]}), aliases=[PN],
+               ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat.md": new})
+
+        fm = (vault / "Pat Example.md").read_text(encoding="utf-8").split("\n---\n")[0].split("\n")
+        assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat Example.md", "Pat.md"]
+        assert {'contact: "Pat Example"', "tags: [family]"} <= set(fm)
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+            "a shared line from february", "a shared reply from february", "december"]
+
+
+def test_the_other_persons_lines_all_take_the_chats_fuller_name(tmp_path):
+    # The export's own lines can carry a push name ("Pat E.") where its contact is shorter still
+    # ("P"), and the vault knows the person as "Pat Example": every line of theirs takes that name.
+    vault, scratch = folders(tmp_path)
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, {"2026-03-01": [
+        (600, "Pat Example", "a line the fuller copy holds")]}, ts=1795000000).encode("utf-8"))
+    new = chat("P", LID, {"2026-12-01": [(600, "Pat E.", "a december line under a push name")]}, aliases=[PN],
+               ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"P.md": new})
+
+        assert names(vault) == ["Pat Example.md"]
+        assert {who for _, _, who, _ in messages(vault / "Pat Example.md")} == {"Pat Example"}
+
+
 def test_a_name_holding_a_colon_never_moves_into_a_line(tmp_path):
     # Lines read "sender: text", so a line can never carry a name holding ": ": the chat keeps the
     # name, and each line keeps its own sender and text, run after run.
