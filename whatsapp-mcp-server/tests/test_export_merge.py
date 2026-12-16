@@ -1294,3 +1294,66 @@ def test_a_note_typed_under_a_marker_keeps_the_marker_once(tmp_path):
             assert moved(vault) == ["Pat Example.md"]
         kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
         assert kept.read_text(encoding="utf-8") == old
+
+
+def _summer(off, lines):
+    """Five winter days on which a copy's clock agrees with ours, two summer days on which it may
+    run off minutes ahead, and lines [(minute, text)] from the same person on a third summer day."""
+    d = {"2026-01-%02d" % i: [(600, "Pat Example", "winter line number %d here" % i)] for i in range(5, 10)}
+    for i in (6, 7):
+        d["2026-07-%02d" % i] = [(600 + off, "Pat Example", "summer line number %d here" % i)]
+    d["2026-07-08"] = [(minute + off, "Pat Example", text) for minute, text in lines]
+    return d
+
+
+def test_a_copys_marker_pairs_after_its_other_lines_at_every_clock_offset(tmp_path):
+    # One summer the copy's clock ran an hour ahead, so its marker sits at the newest export's time
+    # of the line the copy holds an hour later.
+    decoded = "I will send the receipt this afternoon"
+    n = 0
+    for unread in MARKERS:
+        for before, after, kept, deleted in [
+                # a note typed under the later line: the file holding it keeps a copy
+                ("Meet me at the main entrance\nbring the receipt", "Meet me at the main entrance", True, False),
+                # a transcript the export adds to a voice note: nothing to keep
+                ("[Voice note]", "[Voice note] call you in a bit", False, False),
+                # the marker's message was deleted for everyone: the marker stays
+                ("[Image]", "[Image: the blue door]", False, True)]:
+            for off in (60, 0):
+                n += 1
+                vault, scratch = folders(tmp_path / str(n))
+                old = chat("Pat Example", PN, _summer(off, [(735, unread), (795, before)]))
+                (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+                days = _summer(0, [(795, after)] if deleted else [(735, decoded), (795, after)])
+                days["2026-12-01"] = [(540, "You", "december")]
+                new = chat("Pat Example", PN, days, ts=1797500000)
+
+                for _ in range(2):
+                    export(vault, scratch, {"Pat Example.md": new})
+
+                    got = messages(vault / "Pat Example.md")
+                    july = sorted(t for d, _, _, t in got if d == "2026-07-08")
+                    assert july == sorted([unread if deleted else decoded, after]), (unread, before, off)
+                    assert len(got) == 10, (unread, before, off)
+                    assert moved(vault) == (["Pat Example.md"] if kept else []), (unread, before, off)
+                if kept:
+                    copy = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+                    assert copy.read_text(encoding="utf-8") == old
+
+
+def test_a_note_typed_under_a_marker_gives_way_to_its_decoded_text(tmp_path):
+    for n, unread in enumerate(MARKERS):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"),
+                                                      (900, "Pat Example", unread + "\nask Pat again")]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [(600, "You", "hello"), (900, "Pat Example", "Te llamo luego")],
+                                       "2026-12-01": [(540, "You", "december")]}, ts=1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", "Te llamo luego", "december"]
+            assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old

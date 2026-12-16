@@ -594,6 +594,7 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
     used = [False] * len(ours)
     left = list(range(len(theirs)))
     pairs: list = []
+    at = {}  # each of the copy's lines paired so far -> the clock offset it paired at
 
     def exact(key, offset=0):
         nonlocal left
@@ -607,6 +608,7 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
             hit = index.get(key(t + shift + offset, side, text))
             if hit:
                 used[hit.pop(0)] = True
+                at[j] = offset
             else:
                 rest.append(j)
         left = rest
@@ -633,27 +635,30 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
         ranked = sorted(lines, key=lambda o: (-len(lines[o]), CLOCK_OFFSETS.index(o)))
         return [o for o in ranked if shown(o)]
 
-    def same_minute(offset=0):
+    def same_minute(tries, markers=False):
+        """Pairs each of the copy's lines left with the most alike line of ours sent the same
+        minute by the same side, trying in turn each clock offset tries(j) gives."""
         nonlocal left
         index = defaultdict(list)
         for i, (t, side, text, _) in enumerate(ours):
             if not used[i]:
                 index[(t, side)].append(i)
         rest = []
-        # A copy's marker is like any line of ours (see likeness), so it pairs only with what its
-        # other lines of that minute leave.
-        for j in sorted(left, key=lambda j: is_placeholder(theirs[j][3])):
+        for j in left:
             t, side, text, m = theirs[j]
-            scored = [(likeness(ours[i][3], m), i)
-                      for i in index.get((t + shift + offset, side), ()) if not used[i]]
-            scored = [(score, i) for score, i in scored if score > 0]
-            if not scored:
+            for offset in tries(j):
+                scored = [(likeness(ours[i][3], m, markers), i)
+                          for i in index.get((t + shift + offset, side), ()) if not used[i]]
+                scored = [(score, i) for score, i in scored if score > 0]
+                if scored:
+                    hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
+                    used[hit] = True
+                    at[j] = offset
+                    pairs.append((ours[hit][3], m))
+                    break
+            else:
                 rest.append(j)
-                continue
-            hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
-            used[hit] = True
-            pairs.append((ours[hit][3], m))
-        left = sorted(rest)
+        left = rest
 
     exact(lambda t, s, x: (t, s, x))
     exact(lambda t, s, x: (t, x))
@@ -661,9 +666,16 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
     for offset in offsets:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x), offset)
-    same_minute()
-    for offset in offsets:
-        same_minute(offset)
+    for offset in [0] + offsets:
+        same_minute(lambda j, o=offset: (o,))
+    # A copy's marker is like any line of ours (see likeness), so markers pair last, with what the
+    # copy's other lines leave at every offset, each first at the offset most of its day's lines
+    # paired at: a clock that disagrees does so all day.
+    day = defaultdict(Counter)
+    for j, offset in at.items():
+        day[theirs[j][0] // 1440][offset] += 1
+    same_minute(lambda j: sorted([0] + offsets, key=lambda o: -day[theirs[j][0] // 1440][o])
+                if marker_line(theirs[j][3]) else (), markers=True)
     return [theirs[j] for j in left], pairs
 
 
@@ -671,20 +683,20 @@ def _text(message) -> str:
     return match_text("\n".join(message[2]))
 
 
-def likeness(a, b) -> float:
+def likeness(a, b, markers=True) -> float:
     """How alike two messages sent the same minute by the same side are, a ours and b the copy's:
     0 when they are two messages. One whose first line is the other's whole text, with lines added
     under it, is the same message too (a note written under it). The copy's marker for a message
-    the bridge could not read (see is_placeholder) is any message of ours, the least alike: the
-    bridge turns that marker into the message once it decrypts or a history sync decodes it, and
-    never a message into a marker. So a marker of ours is only itself, or itself with a note typed
-    under it."""
+    the bridge could not read (see marker_line), even with a note under it, is any message of
+    ours, the least alike, once markers may pair: the bridge turns that marker into the message
+    once it decrypts or a history sync decodes it, and never a message into a marker. So a marker
+    of ours is only itself, or itself with a note typed under it."""
     x, y = _text(a), _text(b)
     head = match_text(a[2][0])
     first = (bool(head) and len(a[2]) != len(b[2]) and head == match_text(b[2][0])
              and head in (x, y))
-    if not first and x != y and is_placeholder(b):
-        return 0.01
+    if not first and x != y and marker_line(b):
+        return 0.01 if markers else 0.0
     if not first and x != y and is_placeholder(a):
         return 0.0
     if not (first or alike(x, y)):
@@ -751,6 +763,13 @@ def attachment_words(text: str) -> list:
 
 UNDECRYPTABLE = re.compile(r"\[Undecryptable message(?::[^\]]*)?\]")
 UNSUPPORTED = re.compile(r"\[(?:Unsupported message|unsupported)(?::[^\]]*)?\]")
+
+
+def marker_line(message) -> bool:
+    """A message whose first line is a marker (see is_placeholder): any lines under it are a note
+    the member typed."""
+    head = match_text(message[2][0]) if message[2] else ""
+    return bool(UNDECRYPTABLE.fullmatch(head) or UNSUPPORTED.fullmatch(head))
 
 
 def is_placeholder(message) -> bool:
