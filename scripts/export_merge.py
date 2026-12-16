@@ -584,7 +584,8 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
     rather than by text). A message we hold may have been written again (cleaned, edited, a
     transcript or note added), or by a clock an hour or a day off the rest of the copy's
     (CLOCK_OFFSETS). In order, a message is ours when we hold one with: the same minute, side and
-    text; the same minute and text; either of those at an hour or a day off, once the copy shares
+    text; the same minute and text, both the member's own or both another sender's (a group member
+    under another name); either of those at an hour or a day off, once the copy shares
     messages with us at its own gap and that offset shows on two different lines on two different
     days, or on three lines of 12 or more characters that each copy holds once (a clock that
     disagrees does so all season, a line that repeats by chance does not); the same minute and
@@ -661,11 +662,11 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
         left = rest
 
     exact(lambda t, s, x: (t, s, x))
-    exact(lambda t, s, x: (t, x))
+    exact(lambda t, s, x: (t, x, s == "You"))
     offsets = clock_offsets()
     for offset in offsets:
         exact(lambda t, s, x: (t, s, x), offset)
-        exact(lambda t, s, x: (t, x), offset)
+        exact(lambda t, s, x: (t, x, s == "You"), offset)
     for offset in [0] + offsets:
         same_minute(lambda j, o=offset: (o,))
     # A copy's marker is like any line of ours (see likeness), so markers pair last, with what the
@@ -1129,17 +1130,18 @@ class Run:
         for c in kept_apart:
             self.notes.append(f"left where it is, its messages combined (layout not read back "
                               f"exactly, or a note above its first day): {c.path.relative_to(self.vault)}")
-        # The copy at the target path first, then the fullest ones, then the ones kept apart.
-        order = sorted(copies, key=lambda c: (not same_path(c.path, target), -c.count(), c.path.name))
         pre_from = next((c for c in copies if same_path(c.path, target)), None)
         if replaced is not None:
             self.notes.append(f"combined from a lenient read, a copy kept in the moved folder "
                               f"(layout not read back exactly): {replaced.path.relative_to(self.vault)}")
-            if replaced.days:
-                order = [replaced] + order
             if replaced.pre is not None:
                 pre_from = replaced
-        order += [c for c in kept_apart if c.days]
+        # The newest copy first (by its last message), so a message shows its newest text: an
+        # older copy's marker for it, or its text before an edit, then pairs with that text. Then
+        # the copy at the target path, the ones read back exactly, the fullest.
+        order = sorted(copies + [c for c in kept_apart + [replaced] if c is not None and c.days],
+                       key=lambda c: (-c.last_ts(), not same_path(c.path, target), c.layout is None,
+                                      -c.count(), c.path.name))
         text, added = combine(inc, order, name_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the

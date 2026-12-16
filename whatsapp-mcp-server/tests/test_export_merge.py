@@ -1357,3 +1357,104 @@ def test_a_note_typed_under_a_marker_gives_way_to_its_decoded_text(tmp_path):
             assert moved(vault) == ["Pat Example.md"]
         kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
         assert kept.read_text(encoding="utf-8") == old
+
+
+def test_a_line_of_the_members_own_never_pairs_with_the_other_persons(tmp_path):
+    # Both sent the same text, or a voice note each, the same minute; the copies differ in which
+    # version of each they hold.
+    fountain, note = "see you by the fountain", "\nbring the receipt"
+    cases = [
+        # the member's line was deleted for everyone, and the member typed a note under the other's
+        ([("You", fountain), ("Pat Example", fountain + note)], [("Pat Example", fountain)]),
+        # a transcript each holds that the other lacks
+        ([("You", "[Voice note]"), ("Pat Example", "[Voice note] see you at the door")],
+         [("You", "[Voice note] on my way now"), ("Pat Example", "[Voice note]")]),
+    ]
+    n = 0
+    for vault_lines, export_lines in cases:
+        for apart in (0, 1):  # the control: the member's line a minute earlier
+            n += 1
+            vault, scratch = folders(tmp_path / str(n))
+            day = lambda lines: [(600, "You", "hello")] + [
+                (900 - (apart if who == "You" else 0), who, text) for who, text in lines]
+            old = chat("Pat Example", PN, {"2026-03-01": day(vault_lines)})
+            (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+            new = chat("Pat Example", PN, {"2026-03-01": day(export_lines), "2026-12-01": [(540, "You", "december")]},
+                       ts=1797500000)
+            mine = [line for line in export_lines if line[0] == "You"] or [line for line in vault_lines if line[0] == "You"]
+            want = sorted([("You", "hello")] + [(w, t.split("\n")[0]) for w, t in mine]
+                          + [line for line in export_lines if line[0] != "You"] + [("You", "december")])
+
+            for _ in range(2):
+                export(vault, scratch, {"Pat Example.md": new})
+
+                assert sorted((w, t) for _, _, w, t in messages(vault / "Pat Example.md")) == want, (n, apart)
+                assert moved(vault) == ["Pat Example.md"], (n, apart)
+            kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+            assert kept.read_text(encoding="utf-8") == old
+
+
+def test_the_newest_copy_of_a_message_wins_over_an_older_one(tmp_path):
+    # Two vault copies of one chat, and tonight's export from a fresh database that holds only
+    # December. The older copy holds an older text of a message the newer copy also holds.
+    base = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "common line number %d" % i)] for i in range(1, 5)}
+    decoded = "I will send the receipt this afternoon"
+    cases = [(unread, decoded, False) for unread in MARKERS] + [
+        (MARKERS[0] + "\nask Pat again", decoded, True),
+        ("[Voice note]", "[Voice note] on my way now", False),
+        ("Meet me at five at the entrance", "Meet me at six at the entrance", True)]
+    n = 0
+    for older_text, newer_text, other_version in cases:
+        for older_at_target in (True, False):
+            n += 1
+            vault, scratch = folders(tmp_path / str(n))
+            if older_at_target:  # tonight's export names the person "Pat"; the vault knows the fuller name
+                older, newer, export_name = "Pat Example.md", "Pat.md", "Pat.md"
+            else:
+                older, newer, export_name = "Pat E.md", "Pat Example.md", "Pat Example.md"
+
+            def copy(text):
+                days = {k: list(v) for k, v in base.items()}
+                days["2026-03-03"].append((735, "Pat Example", text))
+                return days
+            (vault / older).write_bytes(chat(older[:-3], PN, copy(older_text), ts=1795000000).encode("utf-8"))
+            (vault / newer).write_bytes(chat(newer[:-3], PN, copy(newer_text), ts=1796000000).encode("utf-8"))
+            new = chat(export_name[:-3], PN, {"2026-12-01": [(600, "You", "december")]}, ts=1797500000)
+            want_moved = sorted([older if not older_at_target else newer]
+                                + (["Pat Example.md"] if older_at_target and other_version else []))
+
+            for _ in range(2):
+                export(vault, scratch, {export_name: new})
+
+                assert names(vault) == ["Pat Example.md"], (n, older_at_target)
+                march = [t for d, _, _, t in messages(vault / "Pat Example.md") if d == "2026-03-03"]
+                assert march == ["common line number 3", newer_text], (n, older_at_target)
+                assert moved(vault) == want_moved, (n, older_at_target)
+
+
+def test_a_newer_copy_left_where_it_is_still_wins_over_an_older_one(tmp_path):
+    # The newer copy has a note above its first day, so it stays where it is; its messages are
+    # combined all the same.
+    base = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "common line number %d" % i)] for i in range(1, 5)}
+    decoded = "I will send the receipt this afternoon"
+    for n, unread in enumerate(MARKERS):
+        vault, scratch = folders(tmp_path / str(n))
+
+        def copy(text):
+            days = {k: list(v) for k, v in base.items()}
+            days["2026-03-03"].append((735, "Pat Example", text))
+            return days
+        older = chat("Pat Example", PN, copy(unread), ts=1795000000)
+        newer = chat("Pat Example", PN, copy(decoded), ts=1796000000).replace(
+            "# WhatsApp: Pat Example\n", "# WhatsApp: Pat Example\n\nMy notes.\n")
+        (vault / "Pat Example.md").write_bytes(older.encode("utf-8"))
+        (vault / "Pat Example (notes).md").write_bytes(newer.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-12-01": [(600, "You", "december")]}, ts=1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            march = [t for d, _, _, t in messages(vault / "Pat Example.md") if d == "2026-03-03"]
+            assert march == ["common line number 3", decoded]
+            assert (vault / "Pat Example (notes).md").read_text(encoding="utf-8") == newer
+            assert moved(vault) == []
