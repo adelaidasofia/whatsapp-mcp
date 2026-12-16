@@ -1332,14 +1332,6 @@ func exportOneUnit(db *sql.DB, outputDir string, u exportUnit, todayStr string) 
 	return writeResultWrote, nil
 }
 
-// renderMessageText turns one stored message row into the text shown in the
-// chat file, or "" when the row renders nothing (an empty text/system row).
-//
-// This is THE definition of "renderable" — exportOneUnit uses it to build the
-// file and ReconcileVault uses it (via unitHasRenderableMessages) to decide
-// whether a missing file is a dropped chat or a legitimately empty one. Keep
-// it single; two copies of this switch would let the export and its auditor
-// disagree about what a complete vault looks like.
 // layoutLine is a line that reads as the chat file's own layout: a day heading
 // ("## 2026-01-05", or a member's edited "### 2026-01-05") or a message line
 // ("**09:00 AM** Name: text"), after any backslashes an earlier escape put
@@ -1366,6 +1358,14 @@ func escapeLayoutLines(text string) string {
 	return strings.Join(lines, "\n")
 }
 
+// renderMessageText turns one stored message row into the text shown in the
+// chat file, or "" when the row renders nothing (an empty text/system row).
+//
+// This is THE definition of "renderable" — exportOneUnit uses it to build the
+// file and ReconcileVault uses it (via unitHasRenderableMessages) to decide
+// whether a missing file is a dropped chat or a legitimately empty one. Keep
+// it single; two copies of this switch would let the export and its auditor
+// disagree about what a complete vault looks like.
 func renderMessageText(msgType, text, transcript string) string {
 	switch msgType {
 	case "voice", "audio":
