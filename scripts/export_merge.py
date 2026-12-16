@@ -419,7 +419,8 @@ def read_days(body: str, ordered: bool = False):
     """(lines before the first day, [(date, [message, ...])]) read without the layout's rules
     (blank lines, days in order), or None when no day holds a message: what a file that does not
     read back exactly holds, to combine into another file, never to rebuild it from. The lines
-    before the first day are None when a message line is among them."""
+    before the first day are kept as written, a line that reads like a message too (a note may
+    quote one)."""
     pre: list = []
     days: dict = {}
     date = msg = None
@@ -450,8 +451,6 @@ def read_days(body: str, ordered: bool = False):
             while len(msg[2]) > 1 and not msg[2][-1].strip():
                 msg[2].pop()  # the blank line that closes a day
         msgs.sort(key=lambda m: m[0])
-    if any(message_line(line) for line in pre):
-        pre = None
     return pre, sorted(days.items())
 
 
@@ -507,7 +506,7 @@ class ChatFile:
 
     @property
     def pre(self):
-        """Its lines before the first day, kept as they are; None when they cannot be told apart."""
+        """Its lines before the first day, kept as they are; None when no read finds a message."""
         if self.layout is not None:
             return self.layout[0]
         return self.loose[0] if self.loose else None
@@ -619,24 +618,6 @@ def time_shift(ours: list, theirs: list) -> int:
     if best != 0 and (votes[best] < 2 or votes[best] <= votes.get(0, 0)):
         return 0
     return best
-
-
-def shares_message(copy: ChatFile, inc: ChatFile) -> bool:
-    """The copy holds a message the export holds too: the same side and text at the same minute,
-    or at the gap a copy written in another time zone shows, in a line two messages rarely share:
-    8 or more characters (as alike asks) and no attachment or marker line. A bare "[Image]", a
-    marker or a short reply ("ok") reads the same whatever message it stands for, so another
-    chat's file can hold one at the minute and side of one of the chat's. A file no read finds a
-    message in shares none."""
-    if not copy.days or not inc.days:
-        return False
-    direct = inc.direct()
-    ours = timeline(inc.days, direct)
-    theirs = timeline(copy.days, direct)
-    shift = time_shift(ours, theirs)
-    mine = {(t, side, text) for t, side, text, _ in ours}
-    return any((t + shift, side, text) in mine for t, side, text, _ in theirs
-               if len(text) >= 8 and not bracket_kind(text))
 
 
 def missing_from(ours: list, theirs: list, shift: int) -> list:
@@ -1333,35 +1314,6 @@ class Run:
         self.replace(stage_text(dst, None, src), dst, keep_old=False)
         self.stats["updated" if existed else "new"] += 1
 
-    def left_at_own_name(self, rel: Path, inc: ChatFile, index: dict) -> set:
-        """The file at the chat's own name, when the exporter wrote the chat under that name with a
-        number added, left that file as it was, and that file holds a message the chat holds too.
-        The WhatsApp bridge numbers a chat when the file at its name is none of the chats it
-        exports (it moves its own chats' files to their names before it writes). Such a file that
-        shares an id or the phone number with the chat and holds one of its messages is an earlier
-        copy of it: one keyed by an id the database does not know as this chat's, as after a
-        re-pair that knows the person by phone number only. Without a shared message it may be
-        another chat: the person's other chat that this run does not export (under the minimum, or
-        not yet in the database), which takes its file back once it does, or the chat a number's
-        earlier owner had when the new owner's chat takes the name saved for that number. The
-        bridge leaves a chat's file where it is when another file has that chat's name already,
-        so a file holding a chat id that another vault file holds, one that is no copy of this
-        chat, may be an older copy of that other chat: it is left alone."""
-        plain = numbered_from(rel.stem)
-        if not plain or name_words(plain) != name_words(inc.display()):
-            return set()
-        at = rel.with_name(plain + rel.suffix)
-        v, s = self.vault / at, self.scratch / at
-        if not (v.is_file() and s.is_file() and filecmp.cmp(v, s, shallow=False)):
-            return set()
-        own, found = path_key(self.vault / rel), path_key(v)
-        ids = next((i[1] for p, i in index.items() if path_key(p) == found), frozenset())
-        for p, ident in index.items():
-            if path_key(p) not in (own, found) and ident[1] & ids and not copy_strength(ident, inc.identity):
-                return set()
-        copy = ChatFile.read(v)
-        return {found} if copy is not None and shares_message(copy, inc) else set()
-
     def at_own_path(self, src: Path, rel: Path, inc) -> None:
         """No combining: the export lands at its own path when that path is free or holds fewer
         messages (a copy of the file there goes to the moved folder first); otherwise the vault
@@ -1512,11 +1464,11 @@ class Run:
         for n, (src, rel, inc, _) in enumerate(plans):
             if inc is None or inc.identity is None:
                 continue
-            own = {path_key(self.vault / rel)} | self.left_at_own_name(rel, inc, index)
+            own = path_key(self.vault / rel)
             for p, ident in index.items():
                 strength = copy_strength(ident, inc.identity)
-                if not strength and path_key(p) in own and shares_id(ident, inc.identity):
-                    strength = 1  # the file the exporter took for this chat, or left at its name
+                if not strength and path_key(p) == own and shares_id(ident, inc.identity):
+                    strength = 1  # the file the exporter took for this chat
                 if strength:
                     claims[p].append((strength, n))
         for p, found in claims.items():

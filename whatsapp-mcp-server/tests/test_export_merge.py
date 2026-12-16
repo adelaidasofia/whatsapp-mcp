@@ -881,6 +881,42 @@ def test_a_vault_file_that_does_not_read_back_keeps_its_messages_in_the_chat(tmp
         assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat Example.md"]
 
 
+def test_a_note_that_quotes_a_message_stays_when_its_file_does_not_read_back(tmp_path):
+    # The result is built anew at the path of a file that does not read back exactly; the note
+    # above its first day comes along as written, a line in it that reads like a message too.
+    vault, scratch = folders(tmp_path)
+    note = "# WhatsApp: Pat Example\n\nWhat was agreed:\n**%s** Pat Example: january\n" % clock(600)
+    old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")],
+                                   "2026-02-05": [(600, "You", "february")]})
+    old = old.replace("# WhatsApp: Pat Example\n", note).replace("## 2026-02-05\n\n", "## 2026-02-05\n")
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-11-02": [(700, "Pat Example", "november")]}, ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        assert note in (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == ["january", "february", "november"]
+        assert moved(vault) == ["Pat Example.md"]
+
+
+def test_a_day_whose_heading_was_edited_stays_in_the_live_file(tmp_path):
+    # A member edited the first day's heading of a file that does not read back exactly, and the
+    # export lacks that day: its lines stay in the live file as written, the message line too.
+    vault, scratch = folders(tmp_path)
+    old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")],
+                                   "2026-02-05": [(600, "You", "february")]})
+    old = old.replace("## 2026-01-05\n", "## 2026-01-05 (first call)\n").replace("## 2026-02-05\n\n", "## 2026-02-05\n")
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-11-02": [(700, "Pat Example", "november")]}, ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert "## 2026-01-05 (first call)\n\n**%s** Pat Example: january\n" % clock(600) in text
+        assert [t for *_, t in messages(vault / "Pat Example.md")] == ["january", "february", "november"]
+        assert moved(vault) == ["Pat Example.md"]
+
+
 def test_a_note_typed_under_a_message_doubles_no_message_and_keeps_a_copy(tmp_path):
     note = "Note: call her back about the venue"
     for last in ("see you", "see you tomorrow at the cafe"):
@@ -2409,13 +2445,16 @@ def test_two_chats_of_one_person_numbered_apart_keep_their_own_files(tmp_path):
         before = text
 
 
-def test_an_earlier_copy_the_bridge_numbered_the_chat_away_from_is_the_chats(tmp_path):
+def test_a_file_at_the_name_keyed_by_another_id_stays_apart_whatever_it_holds(tmp_path):
     # After a re-pair the bridge's database may know a person by their phone number only, while
     # the file at their name is keyed by their LID (with the number, or the number's JID among its
     # aliases); or an older exporter keyed that file by the number while the database knows the
     # LID. The bridge then writes the chat under the name with the number added and leaves that
-    # file as it was. It is the chat's: the chat stays at its name with every message once and
-    # nothing moved aside, also when the bridge's next runs write the chat there.
+    # file as it was. It may be an older copy of the chat, but the person's other chat or a
+    # number's earlier owner leaves a file there the same way, and another chat can hold a
+    # different message with the same text, minute and side as one of the chat's: what the file
+    # holds cannot tell them apart. It stays apart, whole, even holding the chat's own messages.
+    numbered = "Pat Example (+%s).md" % PHONE
     old = dict(OLD_DAY, **MARCH_DAY)
     new = dict(MARCH_DAY, **DECEMBER_DAY)
     for n, (before, after) in enumerate([
@@ -2425,17 +2464,12 @@ def test_an_earlier_copy_the_bridge_numbered_the_chat_away_from_is_the_chats(tmp
             (chat("…", LID, old, ts=1795000000), chat("Pat Example", PN, new, ts=1797500000))]):
         vault, scratch = folders(tmp_path / str(n))
         (vault / "Pat Example.md").write_bytes(before.encode("utf-8"))
-        text = None
-        for name in ("Pat Example (+%s).md" % PHONE, "Pat Example.md", "Pat Example.md"):
-            export(vault, scratch, {name: after})
+        for _ in range(2):
+            export(vault, scratch, {numbered: after})
 
-            assert names(vault) == ["Pat Example.md"] and moved(vault) == []
-            assert sorted((who, t) for *_, who, t in messages(vault / "Pat Example.md")) == [
-                ("Pat Example", "a line from december"), ("Pat Example", "a line from june 2025"),
-                ("Pat Example", "a line from march")]
-            assert 'contact: "Pat Example"' in (vault / "Pat Example.md").read_text(encoding="utf-8").split("\n")
-            assert text in (None, (vault / "Pat Example.md").read_text(encoding="utf-8"))
-            text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
+            assert (vault / "Pat Example.md").read_text(encoding="utf-8") == before
+            assert [t for *_, t in messages(vault / numbered)] == ["a line from march", "a line from december"]
 
 
 def test_a_file_at_the_name_that_shares_no_message_with_the_chat_stays_apart(tmp_path):
@@ -2479,48 +2513,6 @@ def test_a_file_at_the_name_that_shares_no_message_with_the_chat_stays_apart(tmp
         assert (vault / "Pat Example.md").read_text(encoding="utf-8") == earlier
         assert [(who, t) for *_, who, t in messages(vault / numbered)] == [
             ("You", "a first line to the number's new owner")]
-
-
-def test_a_file_at_the_name_that_holds_only_a_like_line_that_minute_stays_apart(tmp_path):
-    # As above, but the file at the name holds a line its sender sent the same minute as one of the
-    # chat's, in a like form: a marker for a message the bridge could not read, an image without
-    # the caption the chat's image has, or most of the same text. Inside one chat's copies that is
-    # one message written again; here it may be another chat's own message, and the two read the
-    # same, so taking the file in could drop that message or merge the two. It stays apart, whole.
-    numbered = "Pat Example (+%s).md" % PHONE
-    for n, (theirs, ours) in enumerate([("[Undecryptable message: unavailable]", "a phone line at nine"),
-                                        ("[Image]", "[Image: a kite over the dunes]"),
-                                        ("the ferry leaves at noon", "the ferry leaves at nine")]):
-        vault, scratch = folders(tmp_path / str(n))
-        days = dict(OLD_DAY, **MARCH_DAY, **{"2026-12-14": [(900, "Pat Example", theirs)]})
-        old = chat("Pat Example", LID, days, ts=1795000000)
-        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
-        phone_chat = chat("Pat Example", PN, {"2026-12-14": [(900, "Pat Example", ours)]}, ts=1797400000)
-        for _ in range(2):
-            export(vault, scratch, {numbered: phone_chat})
-
-            assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
-            assert (vault / "Pat Example.md").read_text(encoding="utf-8") == old
-            assert [t for *_, t in messages(vault / numbered)] == [ours]
-
-
-def test_a_file_at_the_name_that_shares_only_a_line_that_can_repeat_stays_apart(tmp_path):
-    # As above, with the same text: a bare attachment line, a marker or a short reply reads the same
-    # whatever message it stands for, so another chat's file can hold one at the minute and side of
-    # one of the chat's. It tells nothing about which chat the file is, so the file stays apart, whole.
-    numbered = "Pat Example (+%s).md" % PHONE
-    for n, line in enumerate(["[Image]", "[Undecryptable message: unavailable]", "ok"]):
-        vault, scratch = folders(tmp_path / str(n))
-        days = dict(OLD_DAY, **MARCH_DAY, **{"2026-12-14": [(900, "Pat Example", line)]})
-        old = chat("Pat Example", LID, days, ts=1795000000)
-        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
-        phone_chat = chat("Pat Example", PN, {"2026-12-14": [(900, "Pat Example", line)]}, ts=1797400000)
-        for _ in range(2):
-            export(vault, scratch, {numbered: phone_chat})
-
-            assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
-            assert (vault / "Pat Example.md").read_text(encoding="utf-8") == old
-            assert [t for *_, t in messages(vault / numbered)] == [line]
 
 
 def test_an_older_copy_of_another_chat_at_the_name_is_never_taken_in(tmp_path):
