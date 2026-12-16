@@ -623,8 +623,11 @@ def time_shift(ours: list, theirs: list) -> int:
 
 def shares_message(copy: ChatFile, inc: ChatFile) -> bool:
     """The copy holds a message the export holds too: the same side and text at the same minute,
-    or at the gap a copy written in another time zone shows. A file no read finds a message in
-    shares none."""
+    or at the gap a copy written in another time zone shows, in a line two messages rarely share:
+    8 or more characters (as alike asks) and no attachment or marker line. A bare "[Image]", a
+    marker or a short reply ("ok") reads the same whatever message it stands for, so another
+    chat's file can hold one at the minute and side of one of the chat's. A file no read finds a
+    message in shares none."""
     if not copy.days or not inc.days:
         return False
     direct = inc.direct()
@@ -632,7 +635,8 @@ def shares_message(copy: ChatFile, inc: ChatFile) -> bool:
     theirs = timeline(copy.days, direct)
     shift = time_shift(ours, theirs)
     mine = {(t, side, text) for t, side, text, _ in ours}
-    return any((t + shift, side, text) in mine for t, side, text, _ in theirs)
+    return any((t + shift, side, text) in mine for t, side, text, _ in theirs
+               if len(text) >= 8 and not bracket_kind(text))
 
 
 def missing_from(ours: list, theirs: list, shift: int) -> list:

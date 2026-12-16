@@ -2504,6 +2504,25 @@ def test_a_file_at_the_name_that_holds_only_a_like_line_that_minute_stays_apart(
             assert [t for *_, t in messages(vault / numbered)] == [ours]
 
 
+def test_a_file_at_the_name_that_shares_only_a_line_that_can_repeat_stays_apart(tmp_path):
+    # As above, with the same text: a bare attachment line, a marker or a short reply reads the same
+    # whatever message it stands for, so another chat's file can hold one at the minute and side of
+    # one of the chat's. It tells nothing about which chat the file is, so the file stays apart, whole.
+    numbered = "Pat Example (+%s).md" % PHONE
+    for n, line in enumerate(["[Image]", "[Undecryptable message: unavailable]", "ok"]):
+        vault, scratch = folders(tmp_path / str(n))
+        days = dict(OLD_DAY, **MARCH_DAY, **{"2026-12-14": [(900, "Pat Example", line)]})
+        old = chat("Pat Example", LID, days, ts=1795000000)
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        phone_chat = chat("Pat Example", PN, {"2026-12-14": [(900, "Pat Example", line)]}, ts=1797400000)
+        for _ in range(2):
+            export(vault, scratch, {numbered: phone_chat})
+
+            assert names(vault) == [numbered, "Pat Example.md"] and moved(vault) == []
+            assert (vault / "Pat Example.md").read_text(encoding="utf-8") == old
+            assert [t for *_, t in messages(vault / numbered)] == [line]
+
+
 def test_an_older_copy_of_another_chat_at_the_name_is_never_taken_in(tmp_path):
     # A person's LID chat and phone-number chat, not linked, carry the same name and phone, so the
     # bridge adds each one's id to the name. The LID chat's file has its numbered name already and
