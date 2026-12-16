@@ -290,6 +290,33 @@ def test_a_copy_keyed_only_by_phone_number_is_found(tmp_path):
     assert [t for *_, t in messages(vault / "Pat Example.md")][0] == "february"
 
 
+def test_a_copy_keyed_by_lid_meets_an_export_keyed_by_the_same_phone(tmp_path):
+    vault, scratch = folders(tmp_path)
+    # The vault copy knows the person by LID only (and their phone); a re-paired database knows
+    # them by phone number only and has not learned the LID yet.
+    old = {"2026-02-01": [(600, "Pat Example", "february")]}
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", LID, old).encode("utf-8"))
+    new = {"2026-03-01": [(600, "Pat", "march")]}
+
+    export(vault, scratch, {"Pat.md": chat("Pat", PN, new, ts=1797500000)})
+    export(vault, scratch, {"Pat.md": chat("Pat", PN, new, ts=1797500000)})
+
+    assert names(vault) == ["Pat Example.md"]
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == ["february", "march"]
+
+
+def test_a_lid_copy_with_another_phone_stays_apart(tmp_path):
+    vault, scratch = folders(tmp_path)
+    old = {"2026-02-01": [(600, "Alex Example", "february")]}
+    (vault / "Alex Example.md").write_bytes(
+        chat("Alex Example", LID, old, phone="15555550999").encode("utf-8"))
+    new = {"2026-03-01": [(600, "Pat Example", "march")]}
+
+    export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, new, ts=1797500000)})
+
+    assert names(vault) == ["Alex Example.md", "Pat Example.md"]
+
+
 def test_a_file_that_also_holds_another_chat_is_left_alone(tmp_path):
     vault, scratch = folders(tmp_path)
     other = "99990000999999@lid"
@@ -2165,3 +2192,70 @@ def test_a_copy_at_the_chats_own_name_keeps_the_chat(tmp_path):
             assert values.get("bio") == ("line one of a block jid: item from a hand edit" if n == 2 else None)
             assert before in (None, text)
             before = text
+
+
+def test_a_name_a_file_name_cannot_hold_keeps_the_chat_at_its_own_name(tmp_path):
+    # The bridge drops what a file name cannot hold (a trailing dot) and turns ":" into "-", so a
+    # chat whose name ends in a dot sits in "Pat Example.md". When the bridge writes it under that
+    # name with the number added, it stays there with every message, and a shorter name of the
+    # same chat goes aside.
+    for n, (contact, stem) in enumerate([("Pat Example.", "Pat Example"), ("Pat: Example", "Pat- Example")]):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / (stem + ".md")).write_bytes(chat(contact, PN, dict(OLD_DAY), ts=1795000000).encode("utf-8"))
+        (vault / "Pat.md").write_bytes(chat("Pat", PN, MARCH_DAY, ts=1796000000).encode("utf-8"))
+        new = chat(contact, LID, dict(MARCH_DAY, **DECEMBER_DAY), aliases=[PN], ts=1797500000)
+        before = None
+        for _ in range(2):
+            export(vault, scratch, {"%s (+%s).md" % (stem, PHONE): new})
+
+            assert names(vault) == [stem + ".md"] and moved(vault) == ["Pat.md"]
+            text = (vault / (stem + ".md")).read_text(encoding="utf-8")
+            assert sorted(t for *_, t in messages(vault / (stem + ".md"))) == [
+                "a line from december", "a line from june 2025", "a line from march"]
+            assert before in (None, text)
+            before = text
+
+
+def test_two_chats_of_one_name_keep_the_numbers_the_bridge_gives_them(tmp_path):
+    # Two people share a name: the bridge writes each under the name with its number, and neither
+    # takes the plain name, also when an older exporter left one of them a file there. That file's
+    # messages join its chat, and a second run changes nothing. The other chat's file is in the
+    # vault from an earlier run, or among this run's exports.
+    other_jid, other_phone = "15555550199@s.whatsapp.net", "15555550199"
+    other = chat("Pat Example", other_jid, {"2026-11-01": [(600, "Pat Example", "the other person")]},
+                 phone=other_phone, ts=1797000000)
+    mine, theirs = "Pat Example (+%s).md" % PHONE, "Pat Example (+%s).md" % other_phone
+    for n, other_in_vault in enumerate([True, False]):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, dict(OLD_DAY), ts=1795000000).encode("utf-8"))
+        if other_in_vault:
+            (vault / theirs).write_bytes(other.encode("utf-8"))
+        new = chat("Pat Example", LID, dict(MARCH_DAY, **DECEMBER_DAY), aliases=[PN], ts=1797500000)
+        before = None
+        for run in range(2):
+            export(vault, scratch, {mine: new} if other_in_vault or run else {mine: new, theirs: other})
+
+            assert names(vault) == [mine, theirs] and moved(vault) == ["Pat Example.md"]
+            text = (vault / mine).read_text(encoding="utf-8")
+            assert sorted(t for *_, t in messages(vault / mine)) == [
+                "a line from december", "a line from june 2025", "a line from march"]
+            assert [t for *_, t in messages(vault / theirs)] == ["the other person"]
+            assert before in (None, text)
+            before = text
+
+
+def test_a_group_keeps_the_name_its_exporter_gives_it(tmp_path):
+    # The bridge names a group "<subject> (group)". An older exporter's file of the same group at
+    # the bare subject joins it there: the result never takes the bare name.
+    group = "120363000000000001@g.us"
+    vault, scratch = folders(tmp_path)
+    (vault / "Group Example.md").write_bytes(chat("Group Example", group, dict(OLD_DAY), phone=None,
+                                                  chat_type="group", ts=1795000000).encode("utf-8"))
+    new = chat("Group Example", group, dict(MARCH_DAY, **DECEMBER_DAY), phone=None, chat_type="group",
+               ts=1797500000)
+    for _ in range(2):
+        export(vault, scratch, {"Group Example (group).md": new})
+
+        assert names(vault) == ["Group Example (group).md"] and moved(vault) == ["Group Example.md"]
+        assert sorted(t for *_, t in messages(vault / "Group Example (group).md")) == [
+            "a line from december", "a line from june 2025", "a line from march"]

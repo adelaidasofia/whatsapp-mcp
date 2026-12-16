@@ -256,7 +256,13 @@ def copy_strength(vault_ident, incoming_ident) -> int:
     if vids:
         if vids <= iids:
             return 2
-        return 1 if iphone and vids <= iids | {iphone} else 0
+        if iphone and vids <= iids | {iphone}:
+            return 1
+        # A copy keyed by the person's LID, from a database that had learned it, meets an export
+        # from one that has not: both name the same phone, and every other id is a LID.
+        if vphone and vphone == iphone and all(v in iids or v.endswith("@lid") for v in vids):
+            return 1
+        return 0
     return 1 if vphone and (vphone in iids or vphone == iphone) else 0
 
 
@@ -301,6 +307,15 @@ def fuller_name(theirs: str, mine: str) -> bool:
     and "Pat Example", "Ines" and "Inés Ejemplo"), and theirs says more."""
     a, b = name_words(theirs), name_words(mine)
     return bool(b) and len(a) >= len(b) and a != b and all(x.startswith(y) for x, y in zip(a, b))
+
+
+def numbered_from(stem: str):
+    """The name a file name holds before a number an exporter added to tell a chat apart, else
+    None: "Pat Example" for "Pat Example (+15555550123)". The WhatsApp bridge adds the phone
+    number, or the chat's id ("(15555550123@s.whatsapp.net)"); a chat type ("(group)") is no
+    number."""
+    m = re.fullmatch(r"(.*\S) \((\+?\d+(?:@[\w.-]+)?)\)", unicodedata.normalize("NFC", stem or "").strip())
+    return m.group(1) if m else None
 
 
 # --- chat body ------------------------------------------------------------------------------
@@ -1256,6 +1271,7 @@ class Run:
         self.notes: list = []
         self.errors: list = []
         self.taken: set = set()  # path_key of every vault file this run wrote: never moved aside
+        self.numbered: dict = defaultdict(list)  # name -> ids of the chats a file has it plus a number
 
     def move_aside(self, path: Path) -> None:
         if path.exists() and path_key(path) not in self.taken:
@@ -1332,16 +1348,21 @@ class Run:
         # "P" stays under "Pat Example" when the vault already knows them so). A copy's name is
         # never taken when the exporter gave that name to another chat this run.
         mine = fold_name(inc.display()) if is_real_name(dst.stem) else None
+        # A copy at the chat's own name keeps the chat when the exporter wrote it under that name
+        # with a number added ("Pat Example (+15555550123)") and no other chat has a file of that
+        # name and a number. The WhatsApp bridge adds the number when it takes that copy for
+        # another chat's file (one an older exporter keyed by another of the chat's ids, or one a
+        # member edited), and its next run would move the chat back. When two chats share a name
+        # it adds one to each, and they keep them.
+        own = numbered_from(dst.stem)
+        own = fold_name(own) if own and name_words(own) == name_words(inc.display()) and all(
+            shares_id(i, inc.identity) for i in self.numbered.get(fold_name(own), ())) else None
 
         def better_name(c) -> bool:
             if (not is_real_name(c.path.stem) or path_key(c.path) in own_paths
                     or path_key(c.path) in self.taken):
                 return False
-            # A copy named the chat's own name keeps the chat when the exporter wrote it under a
-            # longer one ("Pat Example (+15555550123)"). The WhatsApp bridge does so when it takes
-            # that file for another chat's (one an older exporter keyed by another of the chat's
-            # ids, or one a member edited), and its next run would move the chat back.
-            if mine is not None and fold_name(c.path.stem) == mine != fold_name(dst.stem):
+            if own is not None and fold_name(c.path.stem) == own:
                 return True
             return mine is None or fuller_name(c.display(), inc.display())
 
@@ -1450,6 +1471,11 @@ class Run:
                     plans[winners[0]][3].append(c)
 
         own_paths = {path_key(self.vault / rel) for _, rel, _, _ in plans}
+        for path, ident in list(index.items()) + [(rel, inc.identity) for _, rel, inc, _ in plans
+                                                  if inc is not None and inc.identity is not None]:
+            name = numbered_from(path.stem)
+            if name:
+                self.numbered[fold_name(name)].append(ident)
         # Attachments first. A chat that shows one that could not be copied waits for the next
         # run: an exporter copies an attachment only while it writes a chat that changed.
         failed = []
