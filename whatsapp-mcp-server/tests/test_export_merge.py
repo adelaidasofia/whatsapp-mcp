@@ -317,6 +317,21 @@ def test_a_lid_copy_with_another_phone_stays_apart(tmp_path):
     assert names(vault) == ["Alex Example.md", "Pat Example.md"]
 
 
+def test_a_file_naming_another_lid_beside_the_phone_is_left_alone(tmp_path):
+    vault, scratch = folders(tmp_path)
+    # The file names the phone-number JID and a LID the export does not hold: it may be another
+    # chat's, so the shared phone alone never folds it in.
+    both = chat("Alex Example", PN, {"2026-01-01": [(600, "Alex Example", "two chats")]},
+                aliases=["99990000999999@lid"])
+    (vault / "Alex Example.md").write_bytes(both.encode("utf-8"))
+    new = {"2026-11-01": [(600, "You", "one chat")]}
+
+    export(vault, scratch, {"Pat.md": chat("Pat", PN, new, ts=1797500000)})
+
+    assert names(vault) == ["Alex Example.md", "Pat.md"]
+    assert (vault / "Alex Example.md").read_text(encoding="utf-8") == both
+
+
 def test_a_file_that_also_holds_another_chat_is_left_alone(tmp_path):
     vault, scratch = folders(tmp_path)
     other = "99990000999999@lid"

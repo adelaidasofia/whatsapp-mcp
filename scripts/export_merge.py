@@ -259,8 +259,11 @@ def copy_strength(vault_ident, incoming_ident) -> int:
         if iphone and vids <= iids | {iphone}:
             return 1
         # A copy keyed by the person's LID, from a database that had learned it, meets an export
-        # from one that has not: both name the same phone, and every other id is a LID.
-        if vphone and vphone == iphone and all(v in iids or v.endswith("@lid") for v in vids):
+        # from one that has not: both name the same phone, the copy is keyed by that one LID
+        # alone, and the export names no LID of its own. A copy that also names other ids keeps
+        # needing them all in the export (it may hold another chat).
+        if (vphone and vphone == iphone and len(vids) == 1 and next(iter(vids)).endswith("@lid")
+                and not any(i.endswith("@lid") for i in iids)):
             return 1
         return 0
     return 1 if vphone and (vphone in iids or vphone == iphone) else 0
