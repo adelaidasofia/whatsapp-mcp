@@ -1175,6 +1175,31 @@ def test_a_day_only_the_vault_holds_comes_back_in_its_own_order(tmp_path):
         assert "december" in text and moved(vault) == []
 
 
+def test_an_old_exporter_copy_listed_out_of_time_order_keeps_every_message(tmp_path):
+    # The old exporter's files name no jid and no chat_type (whatsapp_chat_kind instead) and list a
+    # day's messages out of time order. A direct chat's file is read in time order, so the old
+    # copy's day goes in by time: each of its lines stays a message, and stays one when a later
+    # export holds that day too.
+    vault, scratch = folders(tmp_path)
+    day = [(760, "Pat Example", "old exporter line three"), (590, "You", "old exporter line one"),
+           (650, "Pat Example", "old exporter line two")]
+    old = [line for line in chat("Pat Example", PN, {"2026-02-10": day}).split("\n")
+           if not line.startswith(("jid:", "chat_type:", "last_message_ts:"))]
+    old = "\n".join(old).replace("last_sync: 2026-12-16",
+                                 'last_sync: 2026-04-23\nwhatsapp_chat_kind: "direct"')
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    tonight = {"2026-12-01": [(540, "You", "a line the new export holds")]}
+    in_time = [("2026-02-10", clock(m), who, text) for m, who, text in sorted(day)]
+
+    for history in ({}, {}, {"2026-02-10": sorted(day)}):  # the last database knows that day too
+        export(vault, scratch, {"Pat Example.md": chat("Pat Example", LID, dict(tonight, **history),
+                                                       aliases=[PN])})
+
+        assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+        assert messages(vault / "Pat Example.md") == in_time + [
+            ("2026-12-01", clock(540), "You", "a line the new export holds")]
+
+
 def test_a_marker_in_the_newest_export_stands_in_for_no_other_message(tmp_path):
     for n, unread in enumerate(["[Undecryptable message: unavailable]",
                                 "[Unsupported message: pollCreationMessageV3]"]):
@@ -1458,3 +1483,151 @@ def test_a_newer_copy_left_where_it_is_still_wins_over_an_older_one(tmp_path):
             assert march == ["common line number 3", decoded]
             assert (vault / "Pat Example (notes).md").read_text(encoding="utf-8") == newer
             assert moved(vault) == []
+
+
+def test_copies_ending_on_the_same_message_go_newest_export_first(tmp_path):
+    # A decode, a transcript or an edit never moves a chat's last message, so two copies exported
+    # before and after one end on the same message: the day each was exported, or its newest
+    # transcript, tells them apart.
+    base = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "common line number %d" % i)] for i in range(1, 5)}
+    cases = [(MARKERS[0], "I will send the receipt this afternoon", False),
+             (MARKERS[1], "I will send the receipt this afternoon", False),
+             ("[Voice note]", "[Voice note] on my way now", False),
+             ("Meet me at five at the entrance", "Meet me at six at the entrance", True)]
+    for n, (old_text, new_text, other_version) in enumerate(cases):
+        voice = new_text.startswith("[Voice note]")
+        for older_at_target in (True, False):
+            vault, scratch = folders(tmp_path / ("%d%s" % (n, "t" if older_at_target else "e")))
+
+            def copy(name, text, day, extra=()):
+                days = {k: list(v) for k, v in base.items()}
+                days["2026-03-03"].append((735, "Pat Example", text))
+                return chat(name, PN, days, ts=1795000000, extra=extra).replace(
+                    "last_sync: 2026-12-16", "last_sync: " + day)
+            if older_at_target:  # tonight's export says "Pat"; the vault knows "Pat Example"
+                older, newer, contact = "Pat Example", "Pat", "Pat"
+            else:
+                older, newer, contact = "Pat E", "Pat Example", "Pat Example"
+            # Exported the same day, a transcript's time tells them apart; else the day does.
+            (vault / (older + ".md")).write_bytes(copy(older, old_text, "2026-03-06" if voice else "2026-03-05").encode("utf-8"))
+            (vault / (newer + ".md")).write_bytes(copy(newer, new_text, "2026-03-06", ["last_transcript_ts: 1795003600"] if voice else ()).encode("utf-8"))
+            new = chat(contact, PN, {"2026-12-01": [(600, "You", "december")]}, ts=1797500000)
+
+            for _ in range(2):
+                export(vault, scratch, {contact + ".md": new})
+
+                assert names(vault) == ["Pat Example.md"]
+                march = [t for d, _, _, t in messages(vault / "Pat Example.md") if d == "2026-03-03"]
+                assert march == ["common line number 3", new_text]
+                assert moved(vault) == sorted([(newer if older_at_target else older) + ".md"]
+                                             + (["Pat Example.md"] if older_at_target and other_version else []))
+
+
+def test_the_file_a_result_replaces_keeps_its_own_frontmatter_values(tmp_path):
+    # A value the member set (tags) differs between two copies: the file at the result's path keeps
+    # its own, and the other copy, moved whole, keeps the other.
+    vault, scratch = folders(tmp_path)
+    base = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "common line number %d" % i)] for i in range(1, 5)}
+    number = "+%s.md" % PHONE
+    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, base, ts=1795000000, extra=["tags: [family]"]).encode("utf-8"))
+    (vault / number).write_bytes(chat("+" + PHONE, PN, base, ts=1796000000, extra=["tags: [work]"]).encode("utf-8"))
+    new = chat("Pat", PN, {"2026-12-01": [(600, "You", "december")]}, ts=1797500000)
+    kept = vault.parent.parent / "⚙️ Meta" / "Export merge moved" / datetime.date.today().isoformat() / vault.name
+
+    for _ in range(2):
+        export(vault, scratch, {"Pat.md": new})
+
+        assert names(vault) == ["Pat Example.md"]
+        assert "tags: [family]" in (vault / "Pat Example.md").read_text(encoding="utf-8").split("\n")
+        assert moved(vault) == [number]
+        assert "tags: [work]" in (kept / number).read_text(encoding="utf-8").split("\n")
+
+
+def test_a_shorter_form_of_a_name_another_copy_has_never_names_the_chat(tmp_path):
+    # Two copies with names fuller than the export's: whichever is newer, the chat keeps the
+    # fullest, and the other person's lines carry it.
+    for n, (older, newer) in enumerate((("Pat Example", "Pat E"), ("Pat E", "Pat Example"))):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / (older + ".md")).write_bytes(chat(older, PN, {"2026-03-01": [(600, older, "a line from march")]}, ts=1795000000).encode("utf-8"))
+        (vault / (newer + ".md")).write_bytes(chat(newer, PN, {"2026-03-01": [(600, newer, "a line from march")],
+                                                               "2026-06-01": [(600, newer, "a line from june")]}, ts=1796000000).encode("utf-8"))
+        new = chat("Pat", PN, {"2026-12-01": [(600, "Pat", "december")]}, ts=1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Pat.md": new})
+
+            assert names(vault) == ["Pat Example.md"]
+            assert 'contact: "Pat Example"' in (vault / "Pat Example.md").read_text(encoding="utf-8").split("\n")
+            lines = messages(vault / "Pat Example.md")
+            assert sorted(t for _, _, _, t in lines) == ["a line from june", "a line from march", "december"]
+            assert {who for _, _, who, _ in lines} == {"Pat Example"}
+
+
+def test_a_group_member_labelled_by_id_in_one_copy_is_one_sender(tmp_path):
+    # A fresh database has no name for a member it only knows from history, so the exporter labels
+    # them by an id where an older copy has their name. Once a line both copies hold shows they are
+    # one member, a message with another version in one copy (a marker decoded since, a note typed
+    # under it, a transcript, an edit) is one message, under either label.
+    group = "120363000000000001@g.us"
+    pat_id, kim_id = "Unknown member 1a2b3c", "Unknown member 4d5e6f"
+    shared = [(600, "Pat Example", "the first shared group line"), (601, "You", "a second shared group line"),
+              (602, "Lee Example", "a reply from the third member")]
+
+    def group_chat(days, ts):
+        return chat("Group Example", group, days, phone=None, chat_type="group", ts=ts)
+
+    def day(pat, more):
+        return [(m, pat if who == "Pat Example" else who, t) for m, who, t in shared] + more
+
+    def at_1140(vault):
+        return sorted((who, t) for d, clk, who, t in messages(vault / "Group Example.md")
+                      if (d, clk) == ("2026-11-20", "11:40 AM"))
+
+    runs = []
+    for old_text, new_text in ((MARKERS[0], "I will send the receipt this afternoon"),
+                               ("I will send the receipt this afternoon\nask Pat again", "I will send the receipt this afternoon"),
+                               ("[Voice note]", "[Voice note] on my way now"),
+                               ("Meet me at five at the entrance", "Meet me at six at the entrance")):
+        for in_vault, in_export in (("Pat Example", pat_id), (pat_id, "Pat Example")):
+            runs.append(({"2026-11-20": day(in_vault, [(700, in_vault, old_text)])},
+                         {"2026-11-20": day(in_export, [(700, in_export, new_text)])},
+                         [(in_export, new_text)]))
+    # Never across members: Pat's marker stays a message of its own beside another member's line
+    # that minute, when that member's id is not the one Pat's lines showed, and when one line only
+    # happens to match another member's (no proof against Pat's lines under Pat's own name).
+    other = (kim_id, "a line only the other member sent")
+    runs.append(({"2026-11-20": day("Pat Example", [(700, "Pat Example", MARKERS[0])])},
+                 {"2026-11-20": day(pat_id, [(700,) + other])},
+                 sorted([("Pat Example", MARKERS[0]), other])))
+    runs.append(({"2026-11-20": day("Pat Example", [(650, "Pat Example", "the same words at the same minute"),
+                                                     (700, "Pat Example", MARKERS[0])])},
+                 {"2026-11-20": day("Pat Example", [(650, kim_id, "the same words at the same minute"), (700,) + other])},
+                 sorted([("Pat Example", MARKERS[0]), other])))
+    for n, (old_days, new_days, want) in enumerate(runs):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Group Example.md").write_bytes(group_chat(old_days, 1796000000).encode("utf-8"))
+        new = group_chat(dict(new_days, **{"2026-12-01": [(600, "You", "december")]}), 1797500000)
+
+        for _ in range(2):
+            export(vault, scratch, {"Group Example.md": new})
+
+            assert at_1140(vault) == want, n
+
+
+def test_a_name_holding_a_colon_never_moves_into_a_line(tmp_path):
+    # Lines read "sender: text", so a line can never carry a name holding ": ": the chat keeps the
+    # name, and each line keeps its own sender and text, run after run.
+    vault, scratch = folders(tmp_path)
+    (vault / "Pat_ Example.md").write_bytes(chat("Pat: Example", PN, {"2026-01-05": [(600, "Pat: Example", "january")]},
+                                                 ts=1795000000).encode("utf-8"))
+    (vault / "….md").write_bytes(chat("…", PN, {"2026-02-01": [(600, "…", "a line from february")]},
+                                     ts=1796000000).encode("utf-8"))
+    new = chat("P", PN, {"2026-12-01": [(600, "You", "december")]}, ts=1797500000)
+
+    for _ in range(2):
+        export(vault, scratch, {"P.md": new})
+
+        assert names(vault) == ["Pat_ Example.md"]
+        assert 'contact: "Pat: Example"' in (vault / "Pat_ Example.md").read_text(encoding="utf-8").split("\n")
+        assert [(who, t) for _, _, who, t in messages(vault / "Pat_ Example.md")] == [
+            ("Pat", "Example: january"), ("…", "a line from february"), ("You", "december")]

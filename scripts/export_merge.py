@@ -63,6 +63,9 @@ UNKNOWN_LABEL = re.compile(
     r"(?:Chat with an unknown (?:number|email address)|Group chat|Broadcast)"
     r"(?: \((?:WhatsApp|iMessage)\))?"
     r"(?: [0-9a-f]{6,64})?(?: \(\w+\))?")
+# The WhatsApp exporter's label for a group member whose name its database lacks: a short id of
+# their account, the same one every time.
+MEMBER_ID = re.compile(r"Unknown member [0-9a-f]{6}")
 # The iMessage exporter's reply quote, the line before a reply: "> Sender: text".
 QUOTE = re.compile(r"> .+?: ")
 # The clock-time notes the iMessage exporter appends to a message, in the local time zone.
@@ -317,7 +320,8 @@ def out_of_order(ml, msg, ordered: bool) -> bool:
     in time order, so in a direct chat (`ordered`) a line more than an hour earlier than the
     message above it is text: an agenda's `**10:00 AM** Panel: ...` pasted into an evening
     message. The hour is a clock turned back for daylight saving. A group chat's file that an
-    older merge wrote is not in time order, so there the time tells nothing."""
+    older merge wrote, and a direct chat's from the old exporter, are not in time order, so there
+    the time tells nothing."""
     return ordered and msg is not None and ml[0] < msg[0] - 60
 
 
@@ -504,6 +508,15 @@ class ChatFile:
         m = re.search(r"^last_message_ts:\s*['\"]?(\d+)['\"]?\s*$", self.fm or "", re.M)
         return int(m.group(1)) if m else 0
 
+    def recency(self) -> tuple:
+        """What orders copies newest first: the last message, then the day the copy was exported
+        and its newest transcript (a decode, a transcript or an edit never moves the last
+        message)."""
+        day = re.search(r"^last_sync:\s*['\"]?(\d{4})-(\d{2})-(\d{2})", self.fm or "", re.M)
+        heard = re.search(r"^last_transcript_ts:\s*['\"]?(\d+)['\"]?\s*$", self.fm or "", re.M)
+        return (self.last_ts(), int("".join(day.groups())) if day else 0,
+                int(heard.group(1)) if heard else 0)
+
     def plain_pre(self) -> bool:
         """Before its first day only blank lines and the heading: combining it into another file
         drops nothing."""
@@ -511,6 +524,9 @@ class ChatFile:
             not line.strip() or HEADING.fullmatch(line) for line in self.layout[0])
 
     def direct(self) -> bool:
+        """A chat with one other person, read in time order. The old WhatsApp exporter's files
+        (whatsapp_chat_kind, no chat_type) are not: it listed a day's messages out of time order,
+        so there the time tells nothing (see out_of_order)."""
         return (self.fields.get("chat_type") or self.fields.get("kind")) == "direct"
 
     def display(self) -> str:
@@ -589,13 +605,17 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
     messages with us at its own gap and that offset shows on two different lines on two different
     days, or on three lines of 12 or more characters that each copy holds once (a clock that
     disagrees does so all season, a line that repeats by chance does not); the same minute and
-    side and the most alike text, first at the copy's own gap, then at each offset shown. Two
-    different messages are never one: a line that only repeats at another time, or only shares a
-    minute and sender, is kept."""
+    side and the most alike text, first at the copy's own gap, then at each offset shown. In a
+    group, a member one copy labels by name and the other by the exporter's id for a member it has
+    no name for (MEMBER_ID) is one side once the lines paired by text show it: more of the copy's
+    lines under that label pair across those two labels than under their own, and none with a third.
+    Two different messages are never one: a line that only repeats at another time, or only shares
+    a minute and sender, is kept."""
     used = [False] * len(ours)
     left = list(range(len(theirs)))
     pairs: list = []
     at = {}  # each of the copy's lines paired so far -> the clock offset it paired at
+    partner = {}  # each of the copy's lines paired by text -> the line of ours it paired with
 
     def exact(key, offset=0):
         nonlocal left
@@ -608,7 +628,8 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
             t, side, text, _ = theirs[j]
             hit = index.get(key(t + shift + offset, side, text))
             if hit:
-                used[hit.pop(0)] = True
+                partner[j] = hit.pop(0)
+                used[partner[j]] = True
                 at[j] = offset
             else:
                 rest.append(j)
@@ -647,12 +668,16 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
         rest = []
         for j in left:
             t, side, text, m = theirs[j]
+            hit = None
             for offset in tries(j):
-                scored = [(likeness(ours[i][3], m, markers), i)
-                          for i in index.get((t + shift + offset, side), ()) if not used[i]]
-                scored = [(score, i) for score, i in scored if score > 0]
-                if scored:
-                    hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
+                for s in (side, alias[side]) if side in alias else (side,):  # its own label first
+                    scored = [(likeness(ours[i][3], m, markers), i)
+                              for i in index.get((t + shift + offset, s), ()) if not used[i]]
+                    scored = [(score, i) for score, i in scored if score > 0]
+                    if scored:
+                        hit = max(scored, key=lambda p: (p[0], -p[1]))[1]  # the most alike, then the first
+                        break
+                if hit is not None:
                     used[hit] = True
                     at[j] = offset
                     pairs.append((ours[hit][3], m))
@@ -667,6 +692,15 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
     for offset in offsets:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x, s == "You"), offset)
+    across = defaultdict(Counter)  # the copy's label -> the labels of ours its lines paired with
+    for j, i in partner.items():
+        across[theirs[j][1]][ours[i][1]] += 1
+    alias = {}
+    for side, got in across.items():
+        others = [s for s in got if s != side]
+        if (len(others) == 1 and got[others[0]] > got[side]
+                and bool(MEMBER_ID.fullmatch(side)) != bool(MEMBER_ID.fullmatch(others[0]))):
+            alias[side] = others[0]
     for offset in [0] + offsets:
         same_minute(lambda j, o=offset: (o,))
     # A copy's marker is like any line of ours (see likeness), so markers pair last, with what the
@@ -852,16 +886,26 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
 
     ours = flat()
     added = 0
+    label = name_file.display()
+    # The other person's lines may carry the chat's name only where it reads back as a sender: the
+    # exporters write "sender: text", so a name holding ": " would move part of itself into the text.
+    relabel = direct and is_real_name(label) and ": " not in label
     for c in copies:
         theirs = timeline(c.days, direct)
         shift = time_shift(ours, theirs)
         missing, _ = compare(ours, theirs, shift)
-        fresh = set()  # days only this copy holds: they come back in its own order, as it holds them
+        # Days only this copy holds come back in its own order, as it holds them, where the result
+        # reads that order back. A direct chat's file is read in time order (see out_of_order), so
+        # the days of a copy read without it (the old exporter's, see direct) go in by time.
+        own_order = not direct or c.direct()
+        fresh = set()
         for t, _, _, m in missing:
             t += shift
             date = datetime.date.fromordinal(t // 1440).isoformat()
             msg = [t % 1440, m[1], list(m[2]), list(m[3]), m[4]]
-            if date not in by_date:
+            if relabel and msg[1] != "You" and fuller_name(label, msg[1]):
+                msg[1] = label  # an older copy's shorter form of the chat's name ("Pat E.")
+            if date not in by_date and own_order:
                 fresh.add(date)
             msgs = by_date.setdefault(date, [])
             j = len(msgs)
@@ -872,9 +916,8 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
         if missing:
             ours = flat()
 
-    label = name_file.display()
     renamed = name_file is not incoming and label != incoming.display()
-    if direct and is_real_name(label):
+    if relabel:
         # The other person's lines carry the chat's name, never a placeholder, an unknown label
         # or the shorter name the chat was just renamed from.
         short = incoming.display() if renamed else None
@@ -898,7 +941,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     if last > incoming.last_ts():
         _set_line(lines, "last_message_ts", last)
     have = {m.group(1) for m in (re.match(r"^([A-Za-z_][\w-]*):", ln) for ln in lines) if m}
-    for c in copies:
+    for c in sorted(copies, key=lambda c: c is not pre_from):  # the file replaced keeps its values
         lines += _extra_lines(c.fm, have)
     text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final)
     return text, added
@@ -1116,6 +1159,8 @@ class Run:
             return mine is None or fuller_name(c.display(), inc.display())
 
         better = [c for c in copies if better_name(c)]
+        # Never a shorter form of a name another of them has ("Pat E." of "Pat Example").
+        better = [c for c in better if not any(fuller_name(o.display(), c.display()) for o in better)]
         name_file = max(better, key=lambda c: (c.last_ts(), c.count(), c.path.name)) if better else inc
         target = dst if name_file is inc else name_file.path
         # A file at the target path that does not read back exactly is never rebuilt: a copy of
@@ -1136,12 +1181,13 @@ class Run:
                               f"(layout not read back exactly): {replaced.path.relative_to(self.vault)}")
             if replaced.pre is not None:
                 pre_from = replaced
-        # The newest copy first (by its last message), so a message shows its newest text: an
-        # older copy's marker for it, or its text before an edit, then pairs with that text. Then
-        # the copy at the target path, the ones read back exactly, the fullest.
+        # The newest copy first (by its last message, then by the day it was exported and its
+        # newest transcript), so a message shows its newest text: an older copy's marker for it,
+        # or its text before an edit, then pairs with that text. Then the copy at the target path,
+        # the ones read back exactly, the fullest.
         order = sorted(copies + [c for c in kept_apart + [replaced] if c is not None and c.days],
-                       key=lambda c: (-c.last_ts(), not same_path(c.path, target), c.layout is None,
-                                      -c.count(), c.path.name))
+                       key=lambda c: (tuple(-v for v in c.recency()), not same_path(c.path, target),
+                                      c.layout is None, -c.count(), c.path.name))
         text, added = combine(inc, order, name_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the
