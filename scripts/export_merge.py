@@ -53,6 +53,7 @@ Runs on the system Python (3.9) with the standard library only.
 """
 from __future__ import annotations
 
+import bisect
 import codecs
 import datetime
 import difflib
@@ -391,10 +392,13 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
     day only in that layout, with a date in that range, and as part of the longest run of such
     lines in date order; where two runs are as long, the earlier line, except above the first day,
     where a dated line gives way to a later one with its date when each message line under it, up
-    to that later one, is a line further down (a member's note quoting a message with its heading;
-    a first day pasting its own heading holds the pasting message, which no line further down
-    repeats; `notes` False: an exporter's file, which has no such note). Any other dated line is
-    text (a line of a pasted note).
+    to that later one, has a message line at its time and of its side (the member's own or another
+    sender's) under that later one, up to the next dated line in that layout: a member's note
+    quoting the first day's messages with their heading, also once a quoted message's text changed
+    (its sender's edit, a transcript, the merge naming its sender) or a word was added to the quote.
+    A first day pasting its own heading holds the pasting message, which the pasted lines do not;
+    `notes` False: an exporter's file, which has no such note. Any other dated line is text (a line
+    of a pasted note).
 
     `every`: every dated line in that layout and range starts a day, in any order (a member's file
     whose days were moved by hand), except a note's above the first day and one whose date starts a
@@ -405,9 +409,12 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
     """
     first, last = bounds or (None, None)
 
-    def quoting(i: int, j: int) -> bool:  # each message line under line i, up to line j, is further down
-        later = set(lines[j + 1:])
-        return all(line in later for line in lines[i + 1:j] if message_line(line) is not None)
+    def said(part: list) -> set:  # the time and side of each message line in part
+        found = (message_line(line) for line in part)
+        return {(ml[0], ml[1] == "You") for ml in found if ml is not None}
+
+    def quoting(i: int, j: int, end: int) -> bool:  # see above: line i quotes the day at line j
+        return said(lines[i + 1:j]) <= said(lines[j + 1:end])
 
     def opens(i: int, exact: bool) -> bool:
         j = i + 1
@@ -429,15 +436,23 @@ def day_starts(lines: list, bounds=None, quotes: bool = False, loose: bool = Fal
         if date and (first is None or first <= date <= last):
             dated.append((i, date))
     exact = [(i, date) for i, date in dated if opens(i, True)]
-    longest = [1] * len(exact)  # the most dated lines in date order from each one on
-    for k in range(len(exact) - 2, -1, -1):
-        longest[k] += max((longest[j] for j in range(k + 1, len(exact)) if exact[j][1] > exact[k][1]),
-                          default=0)
+    # The most dated lines in date order from each one on, found from the last one back: runs[n] is
+    # the latest date that starts an ordered run of n + 1 of the lines after it, negated so it rises.
+    longest, runs = [0] * len(exact), []
+    for k in range(len(exact) - 1, -1, -1):
+        key = -datetime.date.fromisoformat(exact[k][1]).toordinal()
+        n = bisect.bisect_left(runs, key)  # the runs whose latest start is later than this date
+        longest[k] = n + 1
+        if n == len(runs):
+            runs.append(key)
+        else:
+            runs[n] = key
+    ends = [i for i, _ in exact[1:]] + [len(lines)]  # each dated line's next one in that layout
     starts, quoted, prev, left = {}, set(), "", max(longest, default=0)
     for k, (i, date) in enumerate(exact):
         if date > prev and longest[k] == left:
             if notes and not starts and any(exact[j][1] == date and longest[j] == left
-                                            and quoting(i, exact[j][0]) for j in range(k + 1, len(exact))):
+                                            and quoting(i, exact[j][0], ends[j]) for j in range(k + 1, len(exact))):
                 quoted.add(i)  # above the first day: a note quoting a message with its heading
                 continue
             starts[i] = prev = date
@@ -692,6 +707,16 @@ class ChatFile:
         return self.layout is not None and all(
             not line.strip() or HEADING.fullmatch(line) for line in self.layout[0])
 
+    def heads_twice(self) -> bool:
+        """Its first day's heading is also a line of a message of that day: a first day pasting its
+        own heading, or a member's note above the first day quoting it that the read took as that
+        day (see day_starts), its quote now a message. Replacing it keeps a copy, so the note as
+        written is never lost; the result writes such a line with a backslash, so once."""
+        if self.layout is None or not self.layout[1]:
+            return False
+        date, msgs = self.layout[1][0]
+        return any("## " + date in m[2][1:] + m[3] for m in msgs)
+
     def direct(self) -> bool:
         """A chat with one other person, read in time order. The old WhatsApp exporter's files
         (whatsapp_chat_kind, no chat_type) are not: it listed a day's messages out of time order,
@@ -920,12 +945,15 @@ def hidden_messages(pairs: list, days: list, direct: bool) -> list:
     """The message lines a read of a copy took as text of a message that pairs with another version
     of it (see compare), in timeline form. In a direct chat a message line more than an hour
     earlier than the message above it is text (see out_of_order), so a morning's messages under a
-    day heading a member edited or removed by hand read as lines added under the evening message
-    before. So where the copy's version is ours with lines added under it, each added line that
-    reads as a message line comes back, with the lines under it; where it is not (its sender edited
-    it), it is another version of the message, kept whole with its file, and gives none. Such a
-    line is from a day after its message's and before the copy's next one: it goes on the date a
-    "#" line above it names when that falls between them, else on the first of those days."""
+    day heading a member edited, removed or typed a line under by hand read as lines of the evening
+    message before. So each line of the copy's version after the lines both versions begin with
+    that reads as a message line comes back, with the lines under it, unless ours holds that line
+    too: also where ours is another version of the message (a transcript, a caption, a decrypted
+    marker, its sender's edit), which stays, the copy's version kept whole with its file. A message
+    line pasted into a message that its sender then edited or took out comes back the same way: no
+    read can tell it from a message under a heading removed by hand. Such a line is from a day after
+    its message's and before the copy's next one: it goes on the date a "#" line above it names when
+    that falls between them, else on the first of those days."""
     where = {}
     for k, (date, msgs) in enumerate(days):
         later = days[k + 1][0] if k + 1 < len(days) else None
@@ -933,12 +961,13 @@ def hidden_messages(pairs: list, days: list, direct: bool) -> list:
             where[id(m)] = (date, later)
     found = []
     for mine, m in pairs:
-        n = len(mine[2])
-        if len(m[2]) <= n or any(match_text(a) != match_text(b) for a, b in zip(m[2], mine[2])):
-            continue
+        ours = {match_text(line) for line in mine[2]}
+        n = 0  # the lines both versions begin with
+        while n < min(len(m[2]), len(mine[2])) and match_text(m[2][n]) == match_text(mine[2][n]):
+            n += 1
         date, later = where[id(m)]
         day, cur = (datetime.date.fromisoformat(date) + datetime.timedelta(days=1)).isoformat(), None
-        for line in m[2][n:]:
+        for line in m[2][max(n, 1):]:  # its first line is the message's own text
             h = HEADING_DATE.match(line)
             ml = message_line(line)
             if h:
@@ -946,9 +975,11 @@ def hidden_messages(pairs: list, days: list, direct: bool) -> list:
                 named = valid_date(h.group(1))
                 if named and date < named and (later is None or named < later):
                     day = named
-            elif ml:
+            elif ml and match_text(line) not in ours:
                 cur = [ml[0], ml[1], [ml[3]], [], ml[2]]
                 found.append((day, [cur]))
+            elif ml:
+                cur = None  # a line ours holds too: text of the message, not a message of its own
             elif cur is not None:
                 cur[2].append(line)
     for _, (m,) in found:
@@ -1613,13 +1644,15 @@ class Run:
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the
         # target path keeps a copy in the moved folder unless the result holds all of it: another
-        # chat's file, one that does not read back exactly, or one with a fuller version of a
-        # message (a note typed under it, or its text before an edit).
+        # chat's file, one that does not read back exactly, one with a fuller version of a
+        # message (a note typed under it, or its text before an edit), or one whose first day's
+        # heading is also a line of a message (a note above it that may have been read as that day).
         staged = self.stage(target, text)
         if staged is not None:
             self.replace(staged, target, keep_old=replaced is not None or (
                 same_path(target, dst) and dst.exists() and not dst_is_copy) or (
-                pre_from is not None and holds_more(pre_from, text, inc.direct())))
+                pre_from is not None and (holds_more(pre_from, text, inc.direct())
+                                          or pre_from.heads_twice())))
         else:
             self.taken.add(path_key(target))
         # The result now holds every message of the other copies, so a copy that fails to move
