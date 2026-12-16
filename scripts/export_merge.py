@@ -30,8 +30,16 @@ For each chat file the exporter wrote this run:
 A file this script cannot read back exactly (an unexpected layout) is never rebuilt from a parse,
 and nor is a copy with a note above its first day unless it is the file the result replaces (the
 note stays): other copies like that are left where they are, whole, and their messages are
-combined into the chat all the same. At the export's own path, a file that does not read back
-stays when it has more messages, and the export is kept aside.
+combined into the chat all the same. An export that does not read back exactly is not combined:
+it takes its own path unless the file there holds more messages, which then stays while the export
+is kept aside.
+
+An exporter writes each day once, in order, after a blank line, with its messages under it. So in
+an export, a line that reads as a day heading but breaks that (a note pasted into a message) is a
+line of its message, and the result writes it with a backslash before it, which Markdown shows as
+the line itself. A message line a read takes as text of another message (in a direct chat, one
+more than an hour earlier than the message above it, as under a day heading a member edited or
+removed by hand) still comes back as a message when a copy holds it and the export does not.
 
 Only a file the exporter wrote this run speaks for its chat. The scratch folder starts as a copy of
 the vault, so a scratch file that matched the vault when this run started changes nothing, even
@@ -57,6 +65,12 @@ from pathlib import Path
 
 FRONTMATTER = re.compile(r"---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.S)
 DAY = re.compile(r"## (\d{4}-\d{2}-\d{2})")
+# A day heading a member may have edited by hand: "#" marks, then the date ("## 2026-03-02
+# (Monday)", "### 2026-03-02").
+HEADING_DATE = re.compile(r"#+[ \t]*(\d{4}-\d{2}-\d{2})")
+# A line of a message's text that would read as a day heading, as a result is written: with a
+# backslash before it, which Markdown shows as the line itself (see render_body).
+ESCAPED_DAY = re.compile(r"^\\(## \d{4}-\d{2}-\d{2})$", re.M)
 MESSAGE = re.compile(r"\*\*(\d{1,2}):(\d{2}) ([AP]M)\*\* (.*)")
 HEADING = re.compile(r"(# (?:WhatsApp|iMessage): ).*")
 UNKNOWN_LABEL = re.compile(
@@ -331,6 +345,14 @@ def _clock(minute: int) -> str:
     return "%02d:%02d %s" % (h % 12 or 12, minute % 60, "AM" if h < 12 else "PM")
 
 
+def valid_date(text: str):
+    """text as a date, YYYY-MM-DD, when it is one, else None."""
+    try:
+        return datetime.date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
 def message_line(line: str):
     """(minute, sender, separator, text) of a line the exporters write for a message, else None.
     They write a two-digit hour from 01 to 12 and a sender, so a line that only looks like one (an
@@ -354,17 +376,38 @@ def out_of_order(ml, msg, ordered: bool) -> bool:
     return ordered and msg is not None and ml[0] < msg[0] - 60
 
 
-def parse_body(body: str, quotes: bool = False, ordered: bool = False):
+def day_heads(lines: list) -> set:
+    """The `## YYYY-MM-DD` lines that can start a day: those a message line follows before the
+    next such line or the end. An exporter writes a day only with its messages, so a dated line
+    with no message under it is text: a heading in a member's note above the first day, or a line
+    of a message (a pasted note)."""
+    heads, follows = set(), None
+    for i in range(len(lines) - 1, -1, -1):
+        if DAY.fullmatch(lines[i]):
+            if follows == "message":
+                heads.add(i)
+            follows = "day"
+        elif message_line(lines[i]):
+            follows = "message"
+    return heads
+
+
+def parse_body(body: str, quotes: bool = False, ordered: bool = False, export: bool = False):
     """(lines before the first day, [(date, [message, ...])], ends with a blank line) or None.
 
     The exporters write `## YYYY-MM-DD`, a blank line, then one `**HH:MM AM** Sender: text` per
     message (text may run over several lines), and a blank line between days. A message with no
     text may end at its colon (`**HH:MM AM** Sender:`); a line that only looks like a message
-    line is text (see message_line and out_of_order). The iMessage exporter (`quotes`) writes
+    line is text (see message_line and out_of_order), and so is a dated line no message follows
+    (see day_heads). The iMessage exporter (`quotes`) writes
     the quote of the message a reply answers as one `> Sender: text` line right before the reply,
     so that line belongs to the reply, not to the message above it; lines a day's first message follows
     are its own in any file. A message is [minute of the day, sender, [text lines], [lines
     before it], separator].
+
+    `export`: the file an exporter wrote this run. It writes each day once, in order, after a blank
+    line, so there a dated line that breaks that order is a line of a message's text (a pasted
+    note), where in a member's file it makes the layout one that does not read back.
     """
     pre: list = []
     days: list = []
@@ -379,8 +422,16 @@ def parse_body(body: str, quotes: bool = False, ordered: bool = False):
             return True
         return False
 
-    for line in body.split("\n"):
+    lines = body.split("\n")
+    heads = day_heads(lines)
+    first = min(heads, default=-1)  # no day at all: a dated line starts one, as it always did
+    for i, line in enumerate(lines):
         d = DAY.fullmatch(line)
+        if d and i not in heads and (export or i < first):
+            d = None  # a dated line no message follows: text
+        if d and export and not (i > 0 and lines[i - 1] == "" and valid_date(d.group(1))
+                                 and (not days or d.group(1) > days[-1][0])):
+            d = None
         if d:
             if cur is not None and not end_day():
                 return None
@@ -420,17 +471,18 @@ def read_days(body: str, ordered: bool = False):
     (blank lines, days in order), or None when no day holds a message: what a file that does not
     read back exactly holds, to combine into another file, never to rebuild it from. The lines
     before the first day are kept as written, a line that reads like a message too (a note may
-    quote one)."""
+    quote one), and so is a dated line no message follows (see day_heads), with the lines under
+    it."""
     pre: list = []
     days: dict = {}
     date = msg = None
-    for line in body.split("\n"):
+    lines = body.split("\n")
+    heads = day_heads(lines)
+    first = min(heads, default=-1)  # no day at all: a dated line starts one, as it always did
+    for i, line in enumerate(lines):
         d = DAY.fullmatch(line)
-        if d:
-            try:
-                datetime.date.fromisoformat(d.group(1))
-            except ValueError:
-                d = None
+        if d and not (valid_date(d.group(1)) and (i in heads or i > first)):
+            d = None  # an invalid date, or a dated line above the first day no message follows
         if d:
             date, msg = d.group(1), None
             continue
@@ -454,14 +506,21 @@ def read_days(body: str, ordered: bool = False):
     return pre, sorted(days.items())
 
 
-def render_body(pre: list, days: list, final: bool) -> str:
+def render_body(pre: list, days: list, final: bool, escape: bool = False) -> str:
+    """The body of a chat file. `escape`, for a result this script writes: a line of a message that
+    reads as a day heading (a pasted note's `## YYYY-MM-DD`, text in an export, see parse_body)
+    gets a backslash before it, which Markdown shows as the line itself, so the file reads back
+    with that line in its message (see ESCAPED_DAY)."""
+    def lines(text):
+        return ["\\" + x if escape and DAY.fullmatch(x) else x for x in text]
+
     out = list(pre)
     for i, (date, msgs) in enumerate(days):
         out += ["## " + date, ""]
         for minute, sender, text, lead, sep in msgs:
-            out.extend(lead)
+            out.extend(lines(lead))
             out.append("**%s** %s%s%s" % (_clock(minute), sender, sep, text[0]))
-            out.extend(text[1:])
+            out.extend(lines(text[1:]))
         if i < len(days) - 1 or final:
             out.append("")
     return "\n".join(out)
@@ -478,7 +537,7 @@ class ChatFile:
     """A chat file read for merging. `layout` is its parsed body, or None when the body does not
     read back exactly (such a file is never rebuilt from a parse)."""
 
-    def __init__(self, path: Path, text: str, exact: bool = True):
+    def __init__(self, path: Path, text: str, exact: bool = True, export: bool = False):
         self.path = path
         self.text = text
         m = FRONTMATTER.match(text)
@@ -491,7 +550,7 @@ class ChatFile:
             body = text[m.end():]
             ordered = self.direct()
             layout = parse_body(body, quotes=self.fields.get("type") == "imessage-chat",
-                                ordered=ordered) if exact else None
+                                ordered=ordered, export=export) if exact else None
             if layout is not None and render_body(*layout) == body:
                 self.layout = layout
             else:
@@ -512,7 +571,9 @@ class ChatFile:
         return self.loose[0] if self.loose else None
 
     @classmethod
-    def read(cls, path: Path):
+    def read(cls, path: Path, export: bool = False):
+        """The file at path, or None when it cannot be read. `export`: a file an exporter wrote
+        this run (see parse_body)."""
         try:
             data = path.read_bytes()
         except OSError:
@@ -526,7 +587,7 @@ class ChatFile:
             # as Windows-1252, the usual one, so its accented messages still match the export's.
             text = "\n".join(_legacy_line(line) for line in data.split(b"\n"))
             return cls(path, text.replace("\r\n", "\n"), exact=False)
-        return cls(path, text.replace("\r\n", "\n"))  # a file saved with Windows line endings
+        return cls(path, text.replace("\r\n", "\n"), export=export)  # Windows line endings too
 
     def number(self, key: str) -> int:
         """A whole number the frontmatter gives for key, or -1."""
@@ -573,7 +634,7 @@ def match_text(text: str) -> str:
     """A message's text as two exporters agree on it: without the iMessage clock-time notes (a
     copy written in another time zone shows other times), invisible characters dropped, spacing
     evened out."""
-    text = CLOCK_NOTE.sub("", text)
+    text = ESCAPED_DAY.sub(r"\1", CLOCK_NOTE.sub("", text))
     text = "".join(c for c in text if c.isspace() or unicodedata.category(c) not in ("Cf", "Cc"))
     return " ".join(text.split())
 
@@ -625,7 +686,7 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
     return compare(ours, theirs, shift)[0]
 
 
-def compare(ours: list, theirs: list, shift: int) -> tuple:
+def compare(ours: list, theirs: list, shift: int, used: list = None) -> tuple:
     """(the copy's messages we do not hold, [(our message, the copy's)] for the ones paired by minute
     rather than by text). A message we hold may have been written again (cleaned, edited, a
     transcript or note added), or by a clock an hour or a day off the rest of the copy's
@@ -640,8 +701,9 @@ def compare(ours: list, theirs: list, shift: int) -> tuple:
     no name for (MEMBER_ID) is one side once the lines paired by text show it: more of the copy's
     lines under that label pair across those two labels than under their own, and none with a third.
     Two different messages are never one: a line that only repeats at another time, or only shares
-    a minute and sender, is kept."""
-    used = [False] * len(ours)
+    a minute and sender, is kept. used: which of our lines a pairing took, shared with a later
+    comparison (see combine)."""
+    used = [False] * len(ours) if used is None else used
     left = list(range(len(theirs)))
     pairs: list = []
     at = {}  # each of the copy's lines paired so far -> the clock offset it paired at
@@ -774,6 +836,65 @@ def likeness(a, b, markers=True) -> float:
     if not (first or alike(x, y)):
         return 0.0
     return max(difflib.SequenceMatcher(None, x, y, autojunk=False).ratio(), 0.01)
+
+
+def hidden_messages(pairs: list, days: list, direct: bool) -> tuple:
+    """The message lines a read of a copy took as text of a message that pairs with another
+    version of it (see compare), in timeline form, and the days each can be on: each line of the
+    copy's text that reads as a message line and that our version lacks, with the lines under it.
+    In a direct chat a message line more than an hour earlier than the message above it is text
+    (see out_of_order), so a morning's messages under a day heading a member edited or removed by
+    hand read as lines of the evening message before. Such a line is from a day after its
+    message's and before the copy's next one: each goes on the date a "#" line above it names
+    when that falls between them, else on the first of those days, and keeps (first, last) of
+    those days, as ordinals, by id (last None after the copy's last day)."""
+    where = {}
+    for k, (date, msgs) in enumerate(days):
+        later = days[k + 1][0] if k + 1 < len(days) else None
+        for m in msgs:
+            where[id(m)] = (date, later)
+    found, span = [], {}
+    for mine, m in pairs:
+        have = {match_text(line) for line in mine[2]}
+        date, later = where[id(m)]
+        days_between = (datetime.date.fromisoformat(date).toordinal() + 1,
+                        datetime.date.fromisoformat(later).toordinal() - 1 if later else None)
+        day, cur = datetime.date.fromordinal(days_between[0]).isoformat(), None
+        for line in m[2][1:]:
+            h = HEADING_DATE.match(line)
+            ml = message_line(line)
+            if h:
+                cur = None
+                named = valid_date(h.group(1))
+                if named and date < named and (later is None or named < later):
+                    day = named
+            elif ml and match_text(line) not in have:
+                cur = [ml[0], ml[1], [ml[3]], [], ml[2]]
+                found.append((day, [cur]))
+                span[id(cur)] = days_between
+            elif ml:
+                cur = None
+            elif cur is not None:
+                cur[2].append(line)
+    for _, (m,) in found:
+        while len(m[2]) > 1 and not m[2][-1].strip():
+            m[2].pop()
+    return timeline(found, direct), span
+
+
+def held_on_a_day_between(ours: list, used: list, line: tuple, days: tuple, shift: int) -> bool:
+    """Whether one of our messages no pairing took is the copy's line (see hidden_messages) sent on
+    one of the days it can be from: the same side and text at the same clock time. That one is
+    then taken."""
+    t, side, text, _ = line
+    first, last = days
+    for i, (u, s, x, _) in enumerate(ours):
+        day = (u - shift) // 1440  # the day of ours in the copy's clock
+        if (not used[i] and s == side and x == text and (u - shift - t) % 1440 == 0
+                and first <= day and (last is None or day <= last)):
+            used[i] = True
+            return True
+    return False
 
 
 def holds_more(copy, text: str, direct: bool) -> bool:
@@ -1047,7 +1168,14 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     for c in copies:
         theirs = timeline(c.days, direct)
         shift = time_shift(ours, theirs)
-        missing, _ = compare(ours, theirs, shift)
+        used = [False] * len(ours)
+        missing, pairs = compare(ours, theirs, shift, used)
+        # A message a read took as a line of another's text (see hidden_messages) comes back as a
+        # message, unless one of ours the copy's other lines left unpaired is that message.
+        hidden, span = hidden_messages(pairs, c.days, direct)
+        if hidden:
+            missing += [h for h in compare(ours, hidden, shift, used)[0]
+                        if not held_on_a_day_between(ours, used, h, span[id(h[3])], shift)]
         # Days only this copy holds come back in its own order, as it holds them, where the result
         # reads that order back. A direct chat's file is read in time order (see out_of_order), so
         # the days of a copy read without it (the old exporter's, see direct) go in by time.
@@ -1131,7 +1259,7 @@ def combine(incoming: ChatFile, copies: list, name_file: ChatFile, pre_from=None
     # replaced), so the replaced file's last entry stays last.
     have = {k for k, _ in _chunks(lines) if k is not None}
     lines[at:at] = [line for c in copies if c is not pre_from for line in _extra_lines(c.fm, have, owned)]
-    text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final)
+    text = "---\n" + "\n".join(lines) + "\n---\n" + render_body(pre, new_days, final, escape=True)
     return text, added
 
 
@@ -1458,7 +1586,7 @@ class Run:
         # still needs, and its text must already be in hand.
         plans = []
         for src, rel in written:
-            inc = ChatFile.read(src) if src.suffix == ".md" else None
+            inc = ChatFile.read(src, export=True) if src.suffix == ".md" else None
             plans.append([src, rel, inc, []])
         claims = defaultdict(list)  # vault path -> [(strength, plan number)]
         for n, (src, rel, inc, _) in enumerate(plans):

@@ -918,10 +918,10 @@ def test_a_day_whose_heading_was_edited_stays_in_the_live_file(tmp_path):
 
 
 def test_a_day_heading_edited_by_hand_loses_no_message(tmp_path):
-    # Known limit: a day heading a member edited or removed by hand reads as text, so that day's
-    # messages read as the day before's (or, under the first heading, as part of the note above
-    # it) and can show twice once the export holds that day. No message of either copy is lost,
-    # and a second run changes nothing.
+    # Known limit: a day heading a member edited or removed by hand no longer reads as that day's,
+    # so its messages read as the day before's or the day the heading names (or, under the first
+    # heading, as part of the note above it) and can show twice once the export holds that day.
+    # No message of either copy is lost, and a second run changes nothing.
     days = {"2026-01-05": [(600, "Pat Example", "january")],
             "2026-02-05": [(660, "You", "february")],
             "2026-03-05": [(720, "Pat Example", "a line from march")]}
@@ -929,6 +929,7 @@ def test_a_day_heading_edited_by_hand_loses_no_message(tmp_path):
     for n, (heading, edited) in enumerate([("## 2026-02-05\n", "## 2026-02-05 (first call)\n"),
                                            ("## 2026-02-05\n", "## 2026-02-05 \n"),
                                            ("## 2026-02-05\n", "### 2026-02-05\n"),
+                                           ("## 2026-02-05\n", "## 2026-02-06\n"),
                                            ("## 2026-02-05\n\n", ""),
                                            ("## 2026-01-05\n", "## 2026-01-05 (first call)\n")]):
         vault, scratch = folders(tmp_path / str(n))
@@ -942,6 +943,131 @@ def test_a_day_heading_edited_by_hand_loses_no_message(tmp_path):
             live = (vault / "Pat Example.md").read_text(encoding="utf-8")
             assert all("**%s** %s: %s" % (clock(m), who, line) in live
                        for msgs in later.values() for m, who, line in msgs)
+            assert text in (None, live)
+            text = live
+
+
+def test_a_morning_under_a_day_heading_edited_by_hand_stays_a_message(tmp_path):
+    # In a direct chat a message line more than an hour earlier than the message above it is text
+    # (a pasted agenda), so a morning's messages under a day heading a member edited or removed by
+    # hand read as lines of the evening message before. The export holds that evening message but
+    # not the morning (its sender deleted it for everyone): the morning stays a message of its
+    # own, on the day the edited heading names, or the first day it can be on (the day after the
+    # evening's) when the heading is gone, in the chat's file or from a copy elsewhere. Nothing
+    # shows twice, and a second run changes nothing.
+    evening = (1020, "Pat Example", "an evening line before the edited heading")
+    morning = (540, "Pat Example", "a morning line under an edited heading")
+    december = (1020, "Pat Example", "a december line after the edit")
+    tonight = (600, "You", "a new line from tonight")
+    days = {"2026-03-01": [evening], "2026-03-02": [morning], "2026-12-01": [december]}
+    edits = [("## 2026-03-02\n", "## 2026-03-02 (Monday)\n"), ("## 2026-03-02\n", "## 2026-03-02 \n"),
+             ("## 2026-03-02\n", "### 2026-03-02\n"), ("## 2026-03-02\n\n", "")]
+    for n, (heading, edited) in enumerate(edits):
+        for held in (False, True):  # the export lacks the morning, or holds it on its own day
+            for where in ("Pat Example.md", "Archive/Pat Example.md"):
+                vault, scratch = folders(tmp_path / ("%d-%d-%d" % (n, held, len(where))))
+                old = chat("Pat Example", PN, days)
+                assert heading in old
+                (vault / where).parent.mkdir(parents=True, exist_ok=True)
+                (vault / where).write_bytes(old.replace(heading, edited).encode("utf-8"))
+                if where != "Pat Example.md":
+                    plain = {"2026-03-01": [evening], "2026-12-01": [december]}
+                    (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, plain).encode("utf-8"))
+                written = {"2026-03-01": [evening], "2026-12-01": [december], "2026-12-15": [tonight]}
+                if held:
+                    written["2026-03-02"] = [morning]
+                new = chat("Pat Example", PN, written, ts=1797500000)
+                text = None
+                for _ in range(2):
+                    export(vault, scratch, {"Pat Example.md": new})
+
+                    live = vault / "Pat Example.md"
+                    found = messages(live)
+                    assert sorted(t for *_, t in found) == sorted(m[2] for m in (evening, morning, december, tonight))
+                    assert ("2026-03-02", clock(540), "Pat Example", morning[2]) in found
+                    assert names(vault) == ["Pat Example.md"]
+                    assert text in (None, live.read_text(encoding="utf-8"))
+                    text = live.read_text(encoding="utf-8")
+
+
+def test_an_export_whose_message_holds_a_dated_line_is_combined(tmp_path):
+    # A message's text can hold a line that reads as a day heading (a pasted note's "## 2026-01-05").
+    # The export still reads back, so the vault's older messages are combined into it. The result
+    # writes such a line with a backslash before it (Markdown shows the line itself), so the file
+    # reads back too and a second run changes nothing. A dated line no exporter could write as a
+    # day (out of order, or with no message under it) is text; one with a later date, a blank line
+    # before it and a message line under it reads as a day, and its lines stay as written.
+    shared = {"2026-11-02": [(700, "Pat Example", "a shared line")]}
+    older = dict(shared, **{"2026-03-01": [(600, "Pat Example", "an older line the export lacks")]})
+    notes = "notes from the planning call for the gala"
+    pasted = [(notes + "\n## 2026-01-05\nkickoff with the venue team at noon", True),
+              (notes + "\n\n## 2026-01-05\n\n**10:00 AM** Panel: a panel on the future of the gala", True),
+              (notes + "\n\n## 2027-01-05\n\nkickoff with the venue team at noon", True),
+              (notes + "\n\n## 2027-01-05\n\n**10:00 AM** Panel: a panel on the future of the gala", False)]
+    for n, (text, escaped) in enumerate(pasted):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(chat("Pat Example", PN, older).encode("utf-8"))
+        new = chat("Pat Example", PN, dict(shared, **{"2026-12-15": [(1200, "Pat Example", text)]}),
+                   ts=1797500000)
+        shown = text.replace("\n## 20", "\n\\## 20") if escaped else text
+        live = None
+        for _ in range(2):
+            out = export(vault, scratch, {"Pat Example.md": new})
+
+            got = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert "an older line the export lacks" in got and "a shared line" in got
+            assert "**%s** Pat Example: %s\n" % (clock(1200), shown) in got
+            assert "not combined" not in out and names(vault) == ["Pat Example.md"] and moved(vault) == []
+            assert live in (None, got)
+            live = got
+
+
+def test_a_note_with_a_dated_heading_above_the_first_day_is_kept_whole(tmp_path):
+    # A member's note above the first day can hold a dated heading of its own with no message under
+    # it ("## 2025-11-20" and a line of text): it stays part of the note, as written, whether the
+    # file reads back exactly or not (a blank line taken out by hand).
+    note = "Notes from our calls with Pat:\n\n## 2025-11-20\n\nTalked about the venue for the spring gala.\n\n"
+    older = {"2026-03-01": [(600, "Pat Example", "an older line the export lacks")]}
+    new = chat("Pat Example", PN, {"2026-12-15": [(600, "You", "a new line from tonight")]}, ts=1797500000)
+    for odd in (False, True):
+        vault, scratch = folders(tmp_path / str(odd))
+        old = chat("Pat Example", PN, older).replace("# WhatsApp: Pat Example\n\n", "# WhatsApp: Pat Example\n\n" + note)
+        if odd:
+            old = old.replace("## 2026-03-01\n\n", "## 2026-03-01\n")
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert "\n# WhatsApp: Pat Example\n\n" + note + "## 2026-03-01\n\n" in text
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+                "an older line the export lacks", "a new line from tonight"]
+            assert moved(vault) == (["Pat Example.md"] if odd else [])
+
+
+def test_a_message_line_edited_by_hand_loses_no_message(tmp_path):
+    # Known limit: a message line whose time or sender a member edited by hand cannot be told from
+    # a second message with the same text (pairing the two could merge two real messages into one),
+    # so once the export holds that message it shows twice in the chat's file. No message of
+    # either copy is lost, and a second run changes nothing.
+    days = {"2026-03-01": [(600, "Pat Example", "a line from march")],
+            "2026-12-01": [(1020, "Pat Example", "a december line after the edit")]}
+    later = dict(days, **{"2026-12-15": [(600, "You", "a new line from tonight")]})
+    line = "**05:00 PM** Pat Example: a december line after the edit"
+    for n, edited in enumerate(["**05:30 PM** Pat Example: a december line after the edit",
+                                "**05:00 PM** You: a december line after the edit"]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, days)
+        assert line in old
+        (vault / "Pat Example.md").write_bytes(old.replace(line, edited).encode("utf-8"))
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": chat("Pat Example", PN, later, ts=1797500000)})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert all("**%s** %s: %s\n" % (clock(m), who, words) in live
+                       for msgs in later.values() for m, who, words in msgs)
+            assert edited + "\n" in live
             assert text in (None, live)
             text = live
 
@@ -2082,6 +2208,59 @@ def test_a_locked_file_the_result_keeps_a_copy_of_leaves_no_copy_behind(tmp_path
             for p in (tmp_path / str(n)).rglob("*"):
                 os.chflags(p, 0)
         assert (vault / "Pat Example.md").read_text(encoding="utf-8") == odd
+
+
+@pytest.mark.skipif(not hasattr(os, "chflags") or not hasattr(stat, "UF_IMMUTABLE")
+                    or os.geteuid() == 0, reason="needs a file its owner cannot move")
+def test_a_copy_that_cannot_be_moved_aside_stays_whole_and_loses_no_message(tmp_path):
+    # Known limit: a copy the merge cannot move aside (locked in Finder) stays where it is, whole,
+    # and the run exits 1 naming it. The chat's file holds every message of both, so a message
+    # both hold shows in each until the chat next changes; then the copy is moved aside.
+    vault, scratch = folders(tmp_path)
+    shared = {"2026-11-02": [(700, "Pat Example", "a shared line")]}
+    older = dict(shared, **{"2026-01-05": [(600, "Pat Example", "an older line the export lacks")]})
+    (vault / "Archive").mkdir()
+    copy = vault / "Archive" / "Pat Example.md"
+    copy.write_bytes(chat("Pat Example", PN, older).encode("utf-8"))
+    tonight = dict(shared, **{"2026-12-15": [(600, "You", "a new line from tonight")]})
+    later = dict(tonight, **{"2026-12-16": [(660, "Pat Example", "a december line after the edit")]})
+
+    def run(written, code):
+        if scratch.exists():
+            for p in scratch.rglob("*"):
+                os.chflags(p, 0)
+            shutil.rmtree(scratch)
+        shutil.copytree(vault, scratch)
+        for p in scratch.rglob("*"):
+            os.chflags(p, 0)  # the exporter writes its own files
+        for name, text in written.items():
+            (scratch / name).write_bytes(text.encode("utf-8"))
+        r = subprocess.run([sys.executable, "-I", str(SCRIPT), str(vault), str(scratch)],
+                           capture_output=True, text=True, encoding="utf-8")
+        assert r.returncode == code, r.stdout + r.stderr
+        return r.stdout
+
+    os.chflags(copy, stat.UF_IMMUTABLE)
+    try:
+        out = run({"Pat Example.md": chat("Pat Example", PN, tonight, ts=1797500000)}, 1)
+    finally:
+        os.chflags(copy, 0)
+
+    assert "Archive/Pat Example.md: not moved aside" in out
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+        "an older line the export lacks", "a shared line", "a new line from tonight"]
+    assert copy.read_text(encoding="utf-8") == chat("Pat Example", PN, older) and moved(vault) == []
+
+    run({}, 0)  # the chat did not change: the exporter wrote nothing
+
+    assert copy.exists() and moved(vault) == []
+
+    run({"Pat Example.md": chat("Pat Example", PN, later, ts=1797600000)}, 0)
+
+    assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat Example.md"]
+    assert [t for *_, t in messages(vault / "Pat Example.md")] == [
+        "an older line the export lacks", "a shared line", "a new line from tonight",
+        "a december line after the edit"]
 
 
 def test_a_name_holding_a_colon_never_moves_into_a_line(tmp_path):
