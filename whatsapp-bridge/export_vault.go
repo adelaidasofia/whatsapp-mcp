@@ -1070,6 +1070,14 @@ func readChatFileIdentity(path string) chatFileIdentity {
 	}
 	id.exists = true
 	for _, line := range strings.Split(rest[:end], "\n") {
+		// The bridge writes each of its entries on one unindented line, and
+		// YAML reads no indented line as a key of the file: one is a key of a
+		// map a member added, or a line of a value continued on the next
+		// line. Reading it made the chat's own file read as another chat's,
+		// so the export went to a numbered name (tickets#8494).
+		if line == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
 		idx := strings.Index(line, ":")
 		if idx <= 0 {
 			continue

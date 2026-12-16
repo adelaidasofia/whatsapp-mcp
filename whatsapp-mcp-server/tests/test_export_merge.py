@@ -2010,6 +2010,8 @@ def test_a_members_line_is_read_as_yaml_reads_it(tmp_path):
     # text that starts on a line of its own (after an anchor, too) and goes on at the start of the
     # next: each is the member's, read as YAML reads it, kept once where they typed it. The
     # exporter's entries around them take the export's values, and the chat keeps every message.
+    # The bridge reads each line on its own, so it may write this chat's export under a longer
+    # name instead; test_a_copy_at_the_chats_own_name_keeps_the_chat covers that.
     vault, scratch = folders(tmp_path / "whatsapp")
     json_line, dash_key = 'src: {"app":"Chat #2"}', "-reviewed-by-hand: yes"
     tail = ["bio:", '  "line one of a block', 'jid: item from a hand edit"', "notes: &n",
@@ -2102,3 +2104,64 @@ def test_a_quote_a_typo_leaves_open_never_hides_the_chat(tmp_path):
             assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat.md"]
             assert sorted(t for *_, t in messages(vault / "Pat Example.md")) == every
             assert (result.split("\n")[1] == typo) == bool(fuller) and "mood" not in result
+
+
+def test_a_line_naming_an_anchor_is_never_carried_alone(tmp_path):
+    # Another copy's line holding a YAML anchor or alias inside a list or map ("[*t, Pat]") names
+    # an entry of that copy. Carried alone, it names one the result lacks, holds below it or
+    # defines again, and YAML then reads none of the frontmatter, although each copy read. It
+    # stays in the moved copy; a line with no anchor or alias is carried.
+    yaml = pytest.importorskip("yaml")
+    shorter = {d: [(m, "Pat", t) for m, _, t in v] for d, v in dict(MARCH_DAY, **DECEMBER_DAY).items()}
+    cases = [([], ["team: &t [Lee, Sam]", "crew: [*t, Pat]"]),
+             (["team: &t [Lee, Sam]"], ["team: &t [Lee, Sam]", "crew: [*t, Pat]"]),
+             (["notes: &n [Lee]"], ["crew: [&n Sam]"]),
+             (["team: [Lee, Sam]"], ["team: [Lee, Sam]", "crew: [Lee, Sam, Pat]"])]
+    for n, (named, other) in enumerate(cases):
+        vault, scratch = folders(tmp_path / str(n))
+        (vault / "Pat Example.md").write_bytes(
+            chat("Pat Example", PN, dict(OLD_DAY, **MARCH_DAY), ts=1795000000, extra=named).encode("utf-8"))
+        (vault / "Pat.md").write_bytes(chat("Pat", LID, {"2026-03-01": shorter["2026-03-01"]}, aliases=[PN],
+                                            ts=1796000000, extra=other).encode("utf-8"))
+        for _ in range(2):
+            export(vault, scratch, {"Pat.md": chat("Pat", LID, shorter, aliases=[PN], ts=1797500000, extra=other)})
+
+            assert names(vault) == ["Pat Example.md"] and moved(vault) == ["Pat.md"]
+            values = yaml.safe_load((vault / "Pat Example.md").read_text(encoding="utf-8").split("---\n")[1])
+            assert values["contact"] == "Pat Example" and values["message_count"] == 3
+            assert values.get("crew") == (["Lee", "Sam", "Pat"] if n == 3 else None)
+
+
+def test_a_copy_at_the_chats_own_name_keeps_the_chat(tmp_path):
+    # The bridge writes a chat under a longer name ("Pat Example (+15555550123)") when it takes the
+    # file at the chat's own name for another chat's: one an older exporter keyed by the chat's
+    # phone number, which the bridge now files under another id, or one where a member's text runs
+    # on to a line that starts "jid:" (the bridge reads each line on its own). The chat stays at
+    # its own name with every message and nothing moved aside, also when the bridge does so again,
+    # and the file's note above its first day and the member's text stay with it.
+    yaml = pytest.importorskip("yaml")
+    numbered = "Pat Example (+%s).md" % PHONE
+    every = ["a line from december", "a line from june 2025", "a line from march"]
+    note = "A remark kept above the first day.\n\n"
+    member = ['bio: "line one of a block', 'jid: item from a hand edit"']
+    for n, (old, kept) in enumerate([
+            (chat("Pat Example", PN, dict(OLD_DAY, **MARCH_DAY), ts=1795000000), ""),
+            (chat("Pat Example", PN, dict(OLD_DAY, **MARCH_DAY), ts=1795000000), note),
+            (chat("Pat Example", LID, dict(OLD_DAY, **MARCH_DAY), aliases=[PN], ts=1795000000, extra=member),
+             "")]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = old.replace("# WhatsApp: Pat Example\n\n", "# WhatsApp: Pat Example\n\n" + kept, 1)
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", LID, dict(MARCH_DAY, **DECEMBER_DAY), aliases=[PN], ts=1797500000)
+        before = None
+        for name in (numbered, numbered, "Pat Example.md"):
+            export(vault, scratch, {name: new})
+
+            assert names(vault) == ["Pat Example.md"] and moved(vault) == []
+            text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert sorted(t for *_, t in messages(vault / "Pat Example.md")) == every and kept in text
+            values = yaml.safe_load(text.split("---\n")[1])
+            assert values["jid"] == LID and values["alias_jids"] == [PN]
+            assert values.get("bio") == ("line one of a block jid: item from a hand edit" if n == 2 else None)
+            assert before in (None, text)
+            before = text

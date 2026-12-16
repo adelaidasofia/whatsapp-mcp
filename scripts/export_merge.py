@@ -994,11 +994,15 @@ def _chunks(lines: list) -> list:
 
 def _extra_lines(fm: str, have: set, owned: set) -> list:
     """Entries of one line a copy holds, for a key the exporter does not write and `have` lacks:
-    each whole on its line, never a value that spans lines."""
+    each whole on its line, never a value that spans lines, nor a list or map holding an anchor or
+    alias ("[*t, Pat]"), which names an entry of that copy the result may lack, hold below it or
+    name again."""
     out = []
     for key, part in _chunks(fm.split("\n")):
         part = [line for line in part if line.strip()]
         m = re.match(r"([A-Za-z_][\w-]*):[ \t]*([^\s|>&*!%@`].*)$", part[0]) if len(part) == 1 else None
+        if m and m.group(2).startswith(("[", "{")) and re.search(r"[\[{,:][ \t]*[&*]", m.group(2)):
+            continue
         if m and key not in owned and key not in have and _opened_from(part + [""])[1] is None:
             out.append(part[0])
             have.add(key)
@@ -1333,6 +1337,12 @@ class Run:
             if (not is_real_name(c.path.stem) or path_key(c.path) in own_paths
                     or path_key(c.path) in self.taken):
                 return False
+            # A copy named the chat's own name keeps the chat when the exporter wrote it under a
+            # longer one ("Pat Example (+15555550123)"). The WhatsApp bridge does so when it takes
+            # that file for another chat's (one an older exporter keyed by another of the chat's
+            # ids, or one a member edited), and its next run would move the chat back.
+            if mine is not None and fold_name(c.path.stem) == mine != fold_name(dst.stem):
+                return True
             return mine is None or fuller_name(c.display(), inc.display())
 
         # A copy that does not read back exactly may name the chat too, when a lenient read finds
