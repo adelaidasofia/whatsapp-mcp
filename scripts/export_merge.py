@@ -248,7 +248,13 @@ def chat_identity(path: Path):
 def copy_strength(vault_ident, incoming_ident) -> int:
     """How surely a vault file is a copy of the incoming chat: 2 when its chat ids all belong to
     the incoming chat's ids, 1 when they do only once its phone is counted (or it has only a
-    phone and that phone is the incoming chat's), 0 when it is not a copy."""
+    phone and that phone is the incoming chat's), 0 when it is not a copy.
+
+    A file keyed only by chat ids the incoming chat does not have is another chat, even when one
+    of them is the incoming chat's phone number: the WhatsApp bridge exports a person's LID chat
+    and phone-number chat as two chats, each in its own file, until their database links the two
+    (then one export names both ids and claims both files), and a number can pass to someone
+    else."""
     vtype, vids, vphone = vault_ident
     itype, iids, iphone = incoming_ident
     if vtype != itype:
@@ -256,14 +262,7 @@ def copy_strength(vault_ident, incoming_ident) -> int:
     if vids:
         if vids <= iids:
             return 2
-        if iphone and vids <= iids | {iphone}:
-            return 1
-        # A copy keyed by the person's LID, from a database that had learned it, meets an export
-        # from one that has not: both name the same phone, the copy is keyed by that one LID
-        # alone, and the export names no LID of its own. A copy that also names other ids keeps
-        # needing them all in the export (it may hold another chat).
-        if (vphone and vphone == iphone and len(vids) == 1 and next(iter(vids)).endswith("@lid")
-                and not any(i.endswith("@lid") for i in iids)):
+        if iphone and vids & iids and vids <= iids | {iphone}:
             return 1
         return 0
     return 1 if vphone and (vphone in iids or vphone == iphone) else 0
@@ -1274,7 +1273,6 @@ class Run:
         self.notes: list = []
         self.errors: list = []
         self.taken: set = set()  # path_key of every vault file this run wrote: never moved aside
-        self.numbered: dict = defaultdict(list)  # name -> ids of the chats a file has it plus a number
 
     def move_aside(self, path: Path) -> None:
         if path.exists() and path_key(path) not in self.taken:
@@ -1350,22 +1348,26 @@ class Run:
         # export has none, or a fuller form of the export's name (a person whose WhatsApp name is
         # "P" stays under "Pat Example" when the vault already knows them so). A copy's name is
         # never taken when the exporter gave that name to another chat this run.
-        mine = fold_name(inc.display()) if is_real_name(dst.stem) else None
+        mine = fold_name(inc.display()) if is_real_name(numbered_from(dst.stem) or dst.stem) else None
         # A copy at the chat's own name keeps the chat when the exporter wrote it under that name
-        # with a number added ("Pat Example (+15555550123)") and no other chat has a file of that
-        # name and a number. The WhatsApp bridge adds the number when it takes that copy for
-        # another chat's file (one an older exporter keyed by another of the chat's ids, or one a
-        # member edited), and its next run would move the chat back. When two chats share a name
-        # it adds one to each, and they keep them.
+        # with a number added ("Pat Example (+15555550123)"). The WhatsApp bridge adds the number
+        # when it takes that copy for another chat's file (one an older exporter keyed by another
+        # of the chat's ids, or one a member edited), and its next run would move the chat back.
+        # It adds one too when two chats share a name: the one whose copy holds the name keeps
+        # it, and the other keeps its number. Only a copy in the folder the exporter writes to
+        # counts: one a member put in another folder is not the name the exporter took.
         own = numbered_from(dst.stem)
-        own = fold_name(own) if own and name_words(own) == name_words(inc.display()) and all(
-            shares_id(i, inc.identity) for i in self.numbered.get(fold_name(own), ())) else None
+        own = fold_name(own) if own and name_words(own) == name_words(inc.display()) else None
+
+        def at_own_name(c) -> bool:
+            return (own is not None and fold_name(c.path.stem) == own
+                    and path_key(c.path.parent) == path_key(dst.parent))
 
         def better_name(c) -> bool:
             if (not is_real_name(c.path.stem) or path_key(c.path) in own_paths
                     or path_key(c.path) in self.taken):
                 return False
-            if own is not None and fold_name(c.path.stem) == own:
+            if at_own_name(c):
                 return True
             return mine is None or fuller_name(c.display(), inc.display())
 
@@ -1377,6 +1379,11 @@ class Run:
         better = [c for c in better if not any(fuller_name(o.display(), c.display()) for o in better)]
         name_file = max(better, key=lambda c: (c.last_ts(), c.count(), c.path.name)) if better else inc
         target = dst if name_file is inc else name_file.path
+        # A copy at the chat's own name decides where the chat lives, not what it is called: its
+        # contact may be an older or other name ("Pat" in a file named "Pat Example"), so the
+        # export's name stays unless the copy's is a fuller form of it.
+        label_file = inc if at_own_name(name_file) and not fuller_name(
+            name_file.display(), inc.display()) else name_file
         # A file at the target path that does not read back exactly is never rebuilt: a copy of
         # it goes to the moved folder, and the messages a lenient read finds in it are combined.
         replaced = next((c for c in unreadable if same_path(c.path, target)), None)
@@ -1402,7 +1409,7 @@ class Run:
         order = sorted(copies + [c for c in kept_apart + [replaced] if c is not None and c.days],
                        key=lambda c: (tuple(-v for v in c.recency()), not same_path(c.path, target),
                                       c.layout is None, -c.count(), c.path.name))
-        text, added = combine(inc, order, name_file, pre_from)
+        text, added = combine(inc, order, label_file, pre_from)
         others = [c for c in copies if not same_path(c.path, target)]
         # Written first, moved after: a failed write leaves every copy where it was. A file at the
         # target path keeps a copy in the moved folder unless the result holds all of it: another
@@ -1474,11 +1481,6 @@ class Run:
                     plans[winners[0]][3].append(c)
 
         own_paths = {path_key(self.vault / rel) for _, rel, _, _ in plans}
-        for path, ident in list(index.items()) + [(rel, inc.identity) for _, rel, inc, _ in plans
-                                                  if inc is not None and inc.identity is not None]:
-            name = numbered_from(path.stem)
-            if name:
-                self.numbered[fold_name(name)].append(ident)
         # Attachments first. A chat that shows one that could not be copied waits for the next
         # run: an exporter copies an attachment only while it writes a chat that changed.
         failed = []
