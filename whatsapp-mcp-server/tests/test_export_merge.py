@@ -2481,6 +2481,35 @@ def test_a_file_at_the_name_that_shares_no_message_with_the_chat_stays_apart(tmp
             ("You", "a first line to the number's new owner")]
 
 
+def test_a_file_at_the_name_that_holds_another_version_of_a_message_is_the_chats(tmp_path):
+    # The file the bridge numbered the chat away from shares a message with the chat only in
+    # another form: its text before an edit, an image without its caption, or a voice note with a
+    # transcript the export lacks. It is still the chat's: the chat stays at its name with each
+    # message once, in the export's form, and a file holding another version of a message is kept
+    # whole in the moved folder.
+    for n, (before, after, kept) in enumerate([
+            ("a line from decmber", "a line from december", True),
+            ("[Image]", "[Image: the blue door]", False),
+            ("[Voice note] the train left on time", "[Voice note]", True)]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", LID, dict(OLD_DAY, **{"2026-12-15": [(1200, "Pat Example", before)]}),
+                   ts=1795000000)
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-12-15": [(1200, "Pat Example", after)]}, ts=1797500000)
+        text = None
+        for name in ("Pat Example (+%s).md" % PHONE, "Pat Example.md", "Pat Example.md"):
+            export(vault, scratch, {name: new})
+
+            assert names(vault) == ["Pat Example.md"]
+            assert moved(vault) == (["Pat Example.md"] if kept else [])
+            assert [t for *_, t in messages(vault / "Pat Example.md")] == ["a line from june 2025", after]
+            assert text in (None, (vault / "Pat Example.md").read_text(encoding="utf-8"))
+            text = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        if kept:
+            copy = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+            assert copy.read_text(encoding="utf-8") == old
+
+
 def test_an_older_copy_of_another_chat_at_the_name_is_never_taken_in(tmp_path):
     # A person's LID chat and phone-number chat, not linked, carry the same name and phone, so the
     # bridge adds each one's id to the name. The LID chat's file has its numbered name already and
