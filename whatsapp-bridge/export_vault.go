@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -645,7 +646,8 @@ func buildExportUnits(db *sql.DB, includeGroups bool, minMessages int, entries [
 // Display precedence for direct chats: contacts.push_name (primary JID first),
 // then chats.name, then "+<phone>", then the primary JID's digits. Groups use
 // chats.name only — a group must never inherit a person's contact card. A
-// name that is itself a number or JID counts as no name. When no name is
+// name that is itself a number or JID, or that has no letter or digit at all
+// (a push name of "…", tickets#8494), counts as no name. When no name is
 // known the fallback display is kept for the frontmatter `contact:` and the
 // unit is marked unnamed, so assignFilenames never puts it in the file name.
 //
@@ -732,14 +734,14 @@ func resolveUnitIdentities(db *sql.DB, units []exportUnit, chats map[string]chat
 		}
 
 		for _, jid := range u.members { // members are primary-first
-			if c, ok := contacts[jid]; ok && c.pushName != "" && !strings.HasPrefix(c.pushName, "+") && !looksLikeIdentifier(c.pushName) {
+			if c, ok := contacts[jid]; ok && isPersonName(c.pushName) {
 				u.display = c.pushName
 				break
 			}
 		}
 		if u.display == "" {
 			for _, jid := range u.members {
-				if n := chats[jid].name; n != "" && !strings.HasPrefix(n, "+") && !looksLikeIdentifier(n) {
+				if n := chats[jid].name; isPersonName(n) {
 					u.display = n
 					break
 				}
@@ -781,6 +783,23 @@ func looksLikeIdentifier(s string) bool {
 		}
 	}
 	return digits > 0
+}
+
+// isPersonName reports whether s can name a person: not empty, not a
+// "+<digits>" placeholder or another number or JID, and holding at least one
+// letter or digit. A push name of "…" or a few dots would otherwise become the
+// file name and the speaker label, and nobody finds a person by "…".
+func isPersonName(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.HasPrefix(s, "+") || looksLikeIdentifier(s) {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
 }
 
 // unnamedID is the stable disambiguator for a chat with no known name: the
@@ -1051,6 +1070,14 @@ func readChatFileIdentity(path string) chatFileIdentity {
 	}
 	id.exists = true
 	for _, line := range strings.Split(rest[:end], "\n") {
+		// The bridge writes each of its entries on one unindented line, and
+		// YAML reads no indented line as a key of the file: one is a key of a
+		// map a member added, or a line of a value continued on the next
+		// line. Reading it made the chat's own file read as another chat's,
+		// so the export went to a numbered name (tickets#8494).
+		if line == "" || line[0] == ' ' || line[0] == '\t' {
+			continue
+		}
 		idx := strings.Index(line, ":")
 		if idx <= 0 {
 			continue
@@ -1222,12 +1249,13 @@ func exportOneUnit(db *sql.DB, outputDir string, u exportUnit, todayStr string) 
 		speaker := "You"
 		if !m.fromMe {
 			// The bridge fills sender_display with the number or JID when it
-			// knows no name; that never reaches the text (tickets#6939). In a
-			// direct chat the other side is the chat's own label; in a group
-			// an unknown member gets a short id of their JID so members stay
-			// apart without showing the number.
+			// knows no name; that never reaches the text (tickets#6939), nor
+			// does a name with no letter or digit such as "…" (tickets#8494).
+			// In a direct chat the other side is the chat's own label; in a
+			// group an unknown member gets a short id of their JID so members
+			// stay apart without showing the number.
 			switch {
-			case m.senderDisplay != "" && !looksLikeIdentifier(m.senderDisplay):
+			case isPersonName(m.senderDisplay):
 				speaker = m.senderDisplay
 			case u.chatType == "direct" || m.senderJID == "":
 				speaker = label
