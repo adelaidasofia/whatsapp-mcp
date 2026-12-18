@@ -813,7 +813,8 @@ def missing_from(ours: list, theirs: list, shift: int) -> list:
     return compare(ours, theirs, shift)[0]
 
 
-def compare(ours: list, theirs: list, shift: int, used: list = None, beside: list = None) -> tuple:
+def compare(ours: list, theirs: list, shift: int, used: list = None, beside: list = None,
+            guessed: list = None) -> tuple:
     """(the copy's messages we do not hold, [(our message, the copy's)] for the ones paired by minute
     rather than by text). A message we hold may have been written again (cleaned, edited, a
     transcript or note added), or by a clock an hour or a day off the rest of the copy's
@@ -832,7 +833,9 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
     versions, and the file holding the other is kept, see other_version). used: which of our lines
     a pairing took, shared with a later
     comparison (see combine). beside, if given, gets our lines sent the same minute by the same side
-    as a copy's line left unpaired (other than a marker), as the last step compares them."""
+    as a copy's line left unpaired (other than a marker), as the last step compares them. guessed,
+    if given, gets each pair of lines read as one message across two sender labels: a guess (two
+    members may send the same words in one minute), so the file the result replaces is kept."""
     used = [False] * len(ours) if used is None else used
     left = list(range(len(theirs)))
     pairs: list = []
@@ -914,20 +917,29 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
     for offset in offsets:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x, s == "You"), offset)
-    # In a group, the same text in the same minute under two names is one member under two labels
-    # only when one label is the exporter's id for a member (MEMBER_ID), or the copy's label pairs
-    # with that one other name on two lines or more and with no third. Two members who sent the
-    # same words that minute ("Happy birthday!") stay two messages.
+    # In a group, the same text in the same minute under two labels (two names, a name and the
+    # exporter's id for a member, two ids) is one member under two labels only when the copy's label
+    # pairs with that one other label, and with no third, on two lines or more or on one line of 20
+    # or more characters that each copy holds once. A short coincidence stays two messages: two
+    # members may send the same words that minute ("Happy birthday!"). Even a pairing shown is a
+    # guess, so its pairs go to guessed and the file the result replaces is kept.
     cross = Counter((theirs[j][1], ours[i][1]) for j, i in partner.items()
                     if theirs[j][1] != ours[i][1])
     targets = defaultdict(set)
     for x, y in cross:
         targets[x].add(y)
+    held_ours = Counter(text for _, _, text, _ in ours)
+    held_theirs = Counter(text for _, _, text, _ in theirs)
+    proof = {(theirs[j][1], ours[i][1]) for j, i in partner.items()
+             if len(theirs[j][2]) >= 20 and held_ours[theirs[j][2]] == 1
+             and held_theirs[theirs[j][2]] == 1}
     for j, i in list(partner.items()):
         x, y = theirs[j][1], ours[i][1]
-        if x == y or MEMBER_ID.fullmatch(x) or MEMBER_ID.fullmatch(y):
+        if x == y:
             continue
-        if cross[(x, y)] >= 2 and len(targets[x]) == 1:
+        if (cross[(x, y)] >= 2 or (x, y) in proof) and len(targets[x]) == 1:
+            if guessed is not None:
+                guessed.append((ours[i][3], theirs[j][3]))
             continue
         del partner[j], at[j]
         used[i] = False
@@ -1051,8 +1063,9 @@ def holds_more(copy, text: str, direct: bool) -> bool:
     if result.layout is None or not copy.days:
         return False
     ours, theirs = timeline(result.layout[1], direct), timeline(copy.days, direct)
-    missing, pairs = compare(ours, theirs, time_shift(ours, theirs))
-    return bool(missing) or any(other_version(copy_msg, mine) for mine, copy_msg in pairs)
+    guessed: list = []
+    missing, pairs = compare(ours, theirs, time_shift(ours, theirs), guessed=guessed)
+    return bool(missing or guessed) or any(other_version(copy_msg, mine) for mine, copy_msg in pairs)
 
 
 def other_version(theirs, mine) -> bool:

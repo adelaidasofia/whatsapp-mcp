@@ -924,6 +924,50 @@ def test_two_members_sending_the_same_words_the_same_minute_both_stay(tmp_path):
     assert "0 moved aside" in out
 
 
+@pytest.mark.parametrize("in_vault,in_export", [
+    ("Bob Example", "Unknown member 1a2b3c"),
+    ("Unknown member 1a2b3c", "Ana Example"),
+    ("Unknown member aaaaaa", "Unknown member bbbbbb"),
+])
+def test_same_words_in_one_minute_under_a_member_id_stay_two_messages(tmp_path, in_vault, in_export):
+    # A re-paired export labels a member it has no name for by an id; one short line in common is
+    # no proof that the id and the other label are one member.
+    vault, scratch = folders(tmp_path)
+    group = "120363000000000001@g.us"
+
+    def group_chat(who, ts):
+        return chat("Group Example", group, {"2026-03-01": [(600, who, "Happy birthday!"),
+                                                           (700, "You", "thanks")]},
+                    phone=None, chat_type="group", ts=ts)
+
+    (vault / "Group Example.md").write_bytes(group_chat(in_vault, 1797000000).encode("utf-8"))
+    export(vault, scratch, {"Group Example.md": group_chat(in_export, 1797100000)})
+    got = sorted((who, text) for _, _, who, text in messages(vault / "Group Example.md"))
+    assert got == sorted([(in_vault, "Happy birthday!"), (in_export, "Happy birthday!"),
+                          ("You", "thanks")])
+
+
+def test_a_label_pairing_shown_twice_keeps_the_file_it_replaces(tmp_path):
+    # Two members who send the same words in one minute twice look like one member under two
+    # names. The merge reads them as one, so the vault file it replaces is kept whole.
+    vault, scratch = folders(tmp_path)
+    group = "120363000000000001@g.us"
+
+    def group_chat(who, ts):
+        return chat("Group Example", group, {
+            "2026-03-01": [(600, who, "Happy birthday!"), (700, "You", "thanks")],
+            "2026-03-02": [(600, who, "jajaja"), (700, "You", "ok")]},
+            phone=None, chat_type="group", ts=ts)
+
+    (vault / "Group Example.md").write_bytes(group_chat("Bob Example", 1797000000).encode("utf-8"))
+    export(vault, scratch, {"Group Example.md": group_chat("Ana Example", 1797100000)})
+    assert len(moved(vault)) == 1
+    root = vault.parent.parent / "⚙️ Meta" / "Export merge moved"
+    kept = [m for p in root.rglob("*.md") for m in messages(p)]
+    assert {(who, text) for _, _, who, text in kept} >= {("Bob Example", "Happy birthday!"),
+                                                         ("Bob Example", "jajaja")}
+
+
 def test_a_result_that_cannot_be_put_in_place_moves_nothing(tmp_path):
     vault, scratch = folders(tmp_path)
     old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})
