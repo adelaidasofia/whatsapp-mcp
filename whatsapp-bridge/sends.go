@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"go.mau.fi/whatsmeow/proto/waCommon"
@@ -522,10 +523,9 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 
 // --- Recipient resolution ---------------------------------------------------
 
-// resolveRecipient looks up a human-readable display for a JID from our contacts table.
-// Returns (display, true) if we found a contact; (jid, false) otherwise.
 // resolveRecipient turns a JID into the label shown in a draft preview, which
-// is the string the user reads before approving a send. Getting it wrong does
+// is the string the user reads before approving a send. It returns (label,
+// true) when it found a name for the JID and (jid, false) otherwise. Getting it wrong does
 // not corrupt anything, but it removes the only check the two-step flow exists
 // to provide.
 //
@@ -581,15 +581,60 @@ func (s *Server) resolveRecipient(ctx context.Context, jid string) (string, bool
 // ends in "(group)" because a group can carry a person's name, and the preview
 // must not read like that person's direct chat. A group the bridge has no
 // subject for keeps the JID and reports no hit, as before.
+//
+// The subject is text whoever created the group chose, so it is cleaned before
+// it is shown (see groupSubjectLabel). The label is as fresh as chats.name: the
+// bridge refreshes it at start-up and when the account joins a group, so a
+// group renamed since then still shows its old subject until the next start.
 func (s *Server) resolveGroupRecipient(ctx context.Context, jid string) (string, bool) {
 	var name sql.NullString
 	err := s.db.QueryRowContext(ctx,
 		`SELECT name FROM chats WHERE jid = ? AND chat_type = 'group'`, jid,
 	).Scan(&name)
-	if err != nil || strings.TrimSpace(name.String) == "" {
+	if err != nil {
 		return jid, false
 	}
-	return strings.TrimSpace(name.String) + " (group)", true
+	label := groupSubjectLabel(name.String)
+	if label == "" {
+		return jid, false
+	}
+	return label + " (group)", true
+}
+
+// maxGroupLabelRunes bounds a group subject in a preview. WhatsApp itself stops
+// a subject at 100 characters; a longer value can only come from a database row
+// written some other way.
+const maxGroupLabelRunes = 80
+
+// groupSubjectLabel turns a group's subject into one short, plain line for the
+// preview a person reads before approving a send: control and invisible format
+// characters are dropped (a direction override would reorder the " (group)"
+// that follows, a newline would split the label across lines), every run of
+// spacing becomes one space, prompt-injection phrases are redacted as in
+// message text, and the result is cut at maxGroupLabelRunes. An empty result
+// means the subject says nothing a person could read.
+func groupSubjectLabel(subject string) string {
+	var b strings.Builder
+	space := false
+	for _, r := range subject {
+		switch {
+		case unicode.IsSpace(r):
+			space = b.Len() > 0
+		case unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp):
+			// dropped: not text a person reads
+		default:
+			if space {
+				b.WriteByte(' ')
+				space = false
+			}
+			b.WriteRune(r)
+		}
+	}
+	label, _ := Scrub(b.String())
+	if runes := []rune(label); len(runes) > maxGroupLabelRunes {
+		label = strings.TrimSpace(string(runes[:maxGroupLabelRunes-1])) + "…"
+	}
+	return label
 }
 
 func nullString(s string) any {
