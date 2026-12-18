@@ -968,6 +968,35 @@ def test_a_label_pairing_shown_twice_keeps_the_file_it_replaces(tmp_path):
                                                          ("Bob Example", "jajaja")}
 
 
+def test_one_shared_short_line_never_doubles_two_members_histories(tmp_path):
+    # The vault names two members; the export labels them by ids. Both sent the same words at
+    # 10:00, so one exact pairing crosses the members: their other lines still pair each name
+    # with its own id, and the chat shows every message once.
+    vault, scratch = folders(tmp_path)
+    group = "120363000000000001@g.us"
+    ana, bob = "Unknown member aaaaaa", "Unknown member bbbbbb"
+
+    def group_chat(a, b, first, ts):
+        days = {"2026-03-01": [(500, a, "the first line Ana wrote about the plan"),
+                               (501, a, "the second line Ana wrote about the plan"),
+                               (502, b, "the first line Bob wrote about the plan"),
+                               (503, b, "the second line Bob wrote about the plan"),
+                               (600, first, "Happy birthday!"),
+                               (600, b if first == a else a, "Happy birthday!")]}
+        return chat("Group Example", group, days, phone=None, chat_type="group", ts=ts)
+
+    (vault / "Group Example.md").write_bytes(
+        group_chat("Ana Example", "Bob Example", "Ana Example", 1797000000).encode("utf-8"))
+    tonight = group_chat(ana, bob, bob, 1797100000)
+    export(vault, scratch, {"Group Example.md": tonight})
+    assert len(messages(vault / "Group Example.md")) == 6
+
+    before = (vault / "Group Example.md").read_text(encoding="utf-8")
+    out = export(vault, scratch, {"Group Example.md": tonight})
+    assert (vault / "Group Example.md").read_text(encoding="utf-8") == before
+    assert "0 moved aside" in out
+
+
 def test_a_result_that_cannot_be_put_in_place_moves_nothing(tmp_path):
     vault, scratch = folders(tmp_path)
     old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})

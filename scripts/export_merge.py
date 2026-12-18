@@ -919,15 +919,18 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
         exact(lambda t, s, x: (t, x, s == "You"), offset)
     # In a group, the same text in the same minute under two labels (two names, a name and the
     # exporter's id for a member, two ids) is one member under two labels only when the copy's label
-    # pairs with that one other label, and with no third, on two lines or more or on one line of 20
-    # or more characters that each copy holds once. A short coincidence stays two messages: two
-    # members may send the same words that minute ("Happy birthday!"). Even a pairing shown is a
-    # guess, so its pairs go to guessed and the file the result replaces is kept.
+    # pairs with that other label more than with any third (and that label with it), on two lines
+    # or more or on one line of 20 or more characters that each copy holds once. A short
+    # coincidence stays two messages: two members may send the same words that minute ("Happy
+    # birthday!"). Even a pairing shown is a guess, so its pairs go to guessed and the file the
+    # result replaces is kept.
     cross = Counter((theirs[j][1], ours[i][1]) for j, i in partner.items()
                     if theirs[j][1] != ours[i][1])
-    targets = defaultdict(set)
-    for x, y in cross:
-        targets[x].add(y)
+
+    def best(x, y) -> bool:
+        """y is x's one most-paired label, and x is y's."""
+        return all(n < cross[(x, y)] for (a, b), n in cross.items()
+                   if (a == x) != (b == y) and (a == x or b == y))
     held_ours = Counter(text for _, _, text, _ in ours)
     held_theirs = Counter(text for _, _, text, _ in theirs)
     proof = {(theirs[j][1], ours[i][1]) for j, i in partner.items()
@@ -937,7 +940,7 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
         x, y = theirs[j][1], ours[i][1]
         if x == y:
             continue
-        if (cross[(x, y)] >= 2 or (x, y) in proof) and len(targets[x]) == 1:
+        if (cross[(x, y)] >= 2 or (x, y) in proof) and best(x, y):
             if guessed is not None:
                 guessed.append((ours[i][3], theirs[j][3]))
             continue
