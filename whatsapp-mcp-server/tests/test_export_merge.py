@@ -747,6 +747,136 @@ def test_an_edit_the_merge_cannot_pair_keeps_both_texts_and_the_older_file(tmp_p
             assert text in (None, live)
             text = live
 
+
+def test_a_members_hand_edit_of_a_messages_words_loses_no_message(tmp_path):
+    # Known limit: a message whose words a member typed out or replaced by hand in the chat file
+    # leaves the files a sender's edit the merge cannot pair leaves, so both texts show, the file
+    # the result replaces is kept whole in the moved folder, and a second run changes nothing.
+    shared = (540, "You", "a message both hold")
+    for n, (typed, sent) in enumerate([("ok (about the harbour)", "ok"), ("[redacted]", "we meet at the old docks")]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", typed)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", sent)],
+                                       "2026-12-15": [(600, "You", "a new line from tonight")]}, ts=1797500000)
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert "**%s** Pat Example: %s\n" % (clock(1020), typed) in live
+            assert "**%s** Pat Example: %s\n" % (clock(1020), sent) in live
+            assert moved(vault) == ["Pat Example.md"]
+            kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+            assert kept.read_text(encoding="utf-8") == old
+            assert text in (None, live)
+            text = live
+
+
+def test_an_edit_of_a_texts_opening_bracketed_word_shows_once(tmp_path):
+    # A text a member typed that opens with a bracketed word is text, not an attachment of that
+    # kind: its sender's edit of that word, or of its brackets, pairs with it as an edit keeping
+    # most of a text does, and the file holding the text before the edit is kept whole in the moved
+    # folder (an exporter's attachment line spelled anew holds no other version; a typed text does).
+    shared = (540, "You", "a message both hold")
+    before = "[Update] the harbour gate opens at 7"
+    for n, after in enumerate(["[Reminder] the harbour gate opens at 7", "[Update: the harbour gate opens at 7]"]):
+        vault, scratch = folders(tmp_path / str(n))
+        old = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", before)]})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", after)],
+                                       "2026-12-15": [(600, "You", "a new line from tonight")]}, ts=1797500000)
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert live.count("the harbour gate opens at 7") == 1
+            assert "**%s** Pat Example: %s\n" % (clock(1020), after) in live
+            assert moved(vault) == ["Pat Example.md"]
+            kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+            assert kept.read_text(encoding="utf-8") == old
+            assert text in (None, live)
+            text = live
+
+
+@pytest.mark.parametrize("vaults, exports", [
+    ("[Image: the harbour at dawn]", "[Image: the harbour at dusk]"),
+    ("see you at the harbour at five", "see you at the harbour at six"),
+    ("[Voice note]", "[Voice note] the harbour plan for friday"),
+    ("[Image]", "[Image: the harbour at dusk]"),
+    ("[Undecryptable message: unavailable]", "the harbour plan for friday"),
+], ids=["two captions", "two alike texts", "a voice note before its transcript", "a photo with no caption",
+        "a message the bridge could not read"])
+def test_two_messages_of_one_minute_the_merge_pairs_as_one_both_stay_in_the_vault(tmp_path, vaults, exports):
+    # Known limit: two messages one sender sent in one minute, each copy holding one (the export
+    # lacks one its sender deleted for everyone, the vault's file the one written after it), read
+    # as one message's two versions, as their texts pair. The newest shows, and the file holding the
+    # other is kept whole in the moved folder: a text, a caption or transcript, and also a line with
+    # no text of its own (an attachment's bare line, the marker for a message the bridge could not
+    # read). No message leaves the vault, and a second run changes nothing.
+    vault, scratch = folders(tmp_path)
+    shared = (540, "You", "a message both hold")
+    old = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", vaults)]})
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", exports)],
+                                   "2026-12-15": [(600, "You", "a new line from tonight")]}, ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert "**%s** Pat Example: %s\n" % (clock(1020), exports) in live
+        assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
+        assert "**%s** Pat Example: %s\n" % (clock(1020), vaults) in kept.read_text(encoding="utf-8")
+        assert text in (None, live)
+        text = live
+
+
+def test_an_export_kept_aside_never_replaces_one_kept_before(tmp_path):
+    # An export the merge cannot combine (it names no chat) beside a vault file holding more
+    # messages is kept aside in the moved folder under a name of its own: a later run's export
+    # never replaces one kept before, and one already kept there is not kept again.
+    vault, scratch = folders(tmp_path)
+    full = chat("Pat Example", PN, {"2026-03-01": [(540 + i, "Pat Example", "march line %d" % i) for i in range(6)]})
+    (vault / "Pat Example.md").write_bytes(full.encode("utf-8"))
+
+    def unnamed(days, ts):
+        return chat("Pat Example", PN, days, phone="", ts=ts).replace('jid: "%s"\n' % PN, "")
+    first = unnamed({"2026-03-01": [(540, "Pat Example", "march line 0")]}, 1797400000)
+    second = unnamed({"2026-03-01": [(540, "Pat Example", "march line 0")],
+                      "2026-12-15": [(600, "You", "a new line from tonight")]}, 1797500000)
+    for text in (first, second, second):
+        out = export(vault, scratch, {"Pat Example.md": text})
+
+        assert "1 kept" in out
+        assert (vault / "Pat Example.md").read_text(encoding="utf-8") == full
+    root = vault.parent.parent / "⚙️ Meta" / "Export merge moved"
+    assert sorted(p.read_text(encoding="utf-8") for p in root.rglob("*.md")) == sorted([first, second])
+
+
+def test_two_texts_opening_with_one_bracketed_word_sent_in_one_minute_both_stay(tmp_path):
+    # Two messages one sender sent in one minute that open with the same typed bracketed word, each
+    # copy holding one, are two texts, not two renderings of one attachment: both stay.
+    vault, scratch = folders(tmp_path)
+    shared = (540, "You", "a message both hold")
+    old = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", "[Update] the harbour gate opens at 7")]})
+    (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+    new = chat("Pat Example", PN, {"2026-03-01": [shared, (1020, "Pat Example", "[Update] lunch moves to the pier")],
+                                   "2026-12-15": [(600, "You", "a new line from tonight")]}, ts=1797500000)
+    text = None
+    for _ in range(2):
+        export(vault, scratch, {"Pat Example.md": new})
+
+        live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+        assert "**%s** Pat Example: [Update] the harbour gate opens at 7\n" % clock(1020) in live
+        assert "**%s** Pat Example: [Update] lunch moves to the pier\n" % clock(1020) in live
+        assert text in (None, live)
+        text = live
+
+
 def test_another_chats_file_at_the_exports_path_is_moved_aside_never_overwritten(tmp_path):
     vault, scratch = folders(tmp_path)
     # The vault's Pat Example.md belongs to another chat (an old id nothing links to this number),
@@ -1975,7 +2105,11 @@ def test_a_message_the_bridge_could_not_read_gives_way_to_its_text(tmp_path):
             export(vault, scratch, {"Pat Example.md": new})
 
             assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", export_text, "december"]
-            assert moved(vault) == []
+            # The marker may also be another message its sender sent that minute and deleted for
+            # everyone, which the export lacks: the file holding it is kept whole.
+            assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
 
 
 def test_a_pasted_agenda_line_is_text_inside_its_message(tmp_path):
@@ -2146,8 +2280,9 @@ def test_an_edit_that_only_adds_words_or_a_note_of_one_emoji_keeps_the_text_befo
         kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
         assert kept.read_text(encoding="utf-8") == old
 
-    # A transcript, caption or file name added after an attachment's bare line holds nothing the
-    # old line lacks: no copy.
+    # A transcript, caption or file name added after an attachment's bare line: the bare line may
+    # also be another message its sender sent that minute and deleted for everyone, which the
+    # export lacks, so the file holding it is kept whole.
     for n, (bare, added) in enumerate([("[Voice note]", "[Voice note] the train left on time"),
                                        ("[Image]", "[Image: the blue door]"),
                                        ("[Document]", "[Document] plan-2026.pdf")]):
@@ -2160,7 +2295,9 @@ def test_an_edit_that_only_adds_words_or_a_note_of_one_emoji_keeps_the_text_befo
         export(vault, scratch, {"Pat Example.md": new})
 
         assert [t for *_, t in messages(vault / "Pat Example.md")] == ["hello", added, "december"]
-        assert moved(vault) == []
+        assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == old
 
 
 def _day(text: str, date: str) -> str:
@@ -2389,13 +2526,13 @@ def test_a_copys_marker_pairs_after_its_other_lines_at_every_clock_offset(tmp_pa
     decoded = "I will send the receipt this afternoon"
     n = 0
     for unread in MARKERS:
-        for before, after, kept, deleted in [
-                # a note typed under the later line: the file holding it keeps a copy
-                ("Meet me at the main entrance\nbring the receipt", "Meet me at the main entrance", True, False),
-                # a transcript the export adds to a voice note: nothing to keep
-                ("[Voice note]", "[Voice note] call you in a bit", False, False),
+        # The file holding the marker is kept whole in every case: a marker the export shows as its
+        # text, a note typed under the later line, a bare line the export shows with words added.
+        for before, after, deleted in [
+                ("Meet me at the main entrance\nbring the receipt", "Meet me at the main entrance", False),
+                ("[Voice note]", "[Voice note] call you in a bit", False),
                 # the marker's message was deleted for everyone: the marker stays
-                ("[Image]", "[Image: the blue door]", False, True)]:
+                ("[Image]", "[Image: the blue door]", True)]:
             for off in (60, 0):
                 n += 1
                 vault, scratch = folders(tmp_path / str(n))
@@ -2412,10 +2549,9 @@ def test_a_copys_marker_pairs_after_its_other_lines_at_every_clock_offset(tmp_pa
                     july = sorted(t for d, _, _, t in got if d == "2026-07-08")
                     assert july == sorted([unread if deleted else decoded, after]), (unread, before, off)
                     assert len(got) == 10, (unread, before, off)
-                    assert moved(vault) == (["Pat Example.md"] if kept else []), (unread, before, off)
-                if kept:
-                    copy = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
-                    assert copy.read_text(encoding="utf-8") == old
+                    assert moved(vault) == ["Pat Example.md"], (unread, before, off)
+                copy = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+                assert copy.read_text(encoding="utf-8") == old
 
 
 def test_a_note_typed_under_a_marker_gives_way_to_its_decoded_text(tmp_path):
@@ -2476,12 +2612,15 @@ def test_the_newest_copy_of_a_message_wins_over_an_older_one(tmp_path):
     # December. The older copy holds an older text of a message the newer copy also holds.
     base = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "common line number %d" % i)] for i in range(1, 5)}
     decoded = "I will send the receipt this afternoon"
-    cases = [(unread, decoded, False) for unread in MARKERS] + [
-        (MARKERS[0] + "\nask Pat again", decoded, True),
-        ("[Voice note]", "[Voice note] on my way now", False),
-        ("Meet me at five at the entrance", "Meet me at six at the entrance", True)]
+    # Each older text is another version of the newer one: a marker or a bare line the newer copy
+    # shows with text (or another message its sender deleted for everyone), a note, an edit. The
+    # file at the result's path holding it is kept whole.
+    cases = [(unread, decoded) for unread in MARKERS] + [
+        (MARKERS[0] + "\nask Pat again", decoded),
+        ("[Voice note]", "[Voice note] on my way now"),
+        ("Meet me at five at the entrance", "Meet me at six at the entrance")]
     n = 0
-    for older_text, newer_text, other_version in cases:
+    for older_text, newer_text in cases:
         for older_at_target in (True, False):
             n += 1
             vault, scratch = folders(tmp_path / str(n))
@@ -2498,7 +2637,7 @@ def test_the_newest_copy_of_a_message_wins_over_an_older_one(tmp_path):
             (vault / newer).write_bytes(chat(newer[:-3], PN, copy(newer_text), ts=1796000000).encode("utf-8"))
             new = chat(export_name[:-3], PN, {"2026-12-01": [(600, "You", "december")]}, ts=1797500000)
             want_moved = sorted([older if not older_at_target else newer]
-                                + (["Pat Example.md"] if older_at_target and other_version else []))
+                                + (["Pat Example.md"] if older_at_target else []))
 
             for _ in range(2):
                 export(vault, scratch, {export_name: new})
@@ -2534,7 +2673,10 @@ def test_a_newer_copy_left_where_it_is_still_wins_over_an_older_one(tmp_path):
             march = [t for d, _, _, t in messages(vault / "Pat Example.md") if d == "2026-03-03"]
             assert march == ["common line number 3", decoded]
             assert (vault / "Pat Example (notes).md").read_text(encoding="utf-8") == newer
-            assert moved(vault) == []
+            # The file the result replaces holds the marker, which may be another message: kept whole.
+            assert moved(vault) == ["Pat Example.md"]
+        kept = next((vault.parent.parent / "⚙️ Meta" / "Export merge moved").rglob("Pat Example.md"))
+        assert kept.read_text(encoding="utf-8") == older
 
 
 def test_copies_ending_on_the_same_message_go_newest_export_first(tmp_path):
@@ -2542,11 +2684,12 @@ def test_copies_ending_on_the_same_message_go_newest_export_first(tmp_path):
     # before and after one end on the same message: the day each was exported, or its newest
     # transcript, tells them apart.
     base = {"2026-03-0%d" % i: [(600 + i, "Pat Example", "common line number %d" % i)] for i in range(1, 5)}
-    cases = [(MARKERS[0], "I will send the receipt this afternoon", False),
-             (MARKERS[1], "I will send the receipt this afternoon", False),
-             ("[Voice note]", "[Voice note] on my way now", False),
-             ("Meet me at five at the entrance", "Meet me at six at the entrance", True)]
-    for n, (old_text, new_text, other_version) in enumerate(cases):
+    # The file at the result's path holding the older text is kept whole (see the test above).
+    cases = [(MARKERS[0], "I will send the receipt this afternoon"),
+             (MARKERS[1], "I will send the receipt this afternoon"),
+             ("[Voice note]", "[Voice note] on my way now"),
+             ("Meet me at five at the entrance", "Meet me at six at the entrance")]
+    for n, (old_text, new_text) in enumerate(cases):
         voice = new_text.startswith("[Voice note]")
         for older_at_target in (True, False):
             vault, scratch = folders(tmp_path / ("%d%s" % (n, "t" if older_at_target else "e")))
@@ -2572,7 +2715,7 @@ def test_copies_ending_on_the_same_message_go_newest_export_first(tmp_path):
                 march = [t for d, _, _, t in messages(vault / "Pat Example.md") if d == "2026-03-03"]
                 assert march == ["common line number 3", new_text]
                 assert moved(vault) == sorted([(newer if older_at_target else older) + ".md"]
-                                             + (["Pat Example.md"] if older_at_target and other_version else []))
+                                             + (["Pat Example.md"] if older_at_target else []))
 
 
 def test_the_file_a_result_replaces_keeps_its_own_frontmatter_values(tmp_path):

@@ -19,8 +19,9 @@ For each chat file the exporter wrote this run:
   because the file names this chat, and a fresh database may not know every alias yet.
 - The copies are combined into one file: the export, plus every message of a copy that the export
   lacks (history the database never held, or newer lines another exporter wrote). A copy written
-  in another time zone is lined up first, so a message both hold is not added twice, and two
-  different messages are never taken for one.
+  in another time zone is lined up first, so a message both hold is not added twice. Two
+  different messages are taken for one only where the files cannot tell them from one message's
+  two versions (see combine): the file holding the other is then kept in the moved folder.
 - The file goes under the best known name: the export's own name, unless that is a placeholder
   (such as "…"), a bare number or ID, or an "unknown number" label while a copy has a real name,
   or a copy's name is a fuller form of it ("P" never replaces "Pat Example").
@@ -826,8 +827,10 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
     group, a member one copy labels by name and the other by the exporter's id for a member it has
     no name for (MEMBER_ID) is one side once the lines paired by text show it: more of the copy's
     lines under that label pair across those two labels than under their own, and none with a third.
-    Two different messages are never one: a line that only repeats at another time, or only shares
-    a minute and sender, is kept. used: which of our lines a pairing took, shared with a later
+    A line that only repeats at another time, or only shares a minute and sender, is kept (two
+    messages whose texts pair are read as one: the files cannot tell them from one message's two
+    versions, and the file holding the other is kept, see other_version). used: which of our lines
+    a pairing took, shared with a later
     comparison (see combine). beside, if given, gets our lines sent the same minute by the same side
     as a copy's line left unpaired (other than a marker), as the last step compares them."""
     used = [False] * len(ours) if used is None else used
@@ -1035,10 +1038,13 @@ def holds_more(copy, text: str, direct: bool) -> bool:
 
 def other_version(theirs, mine) -> bool:
     """A copy's message holds text ours lacks: any other text (its text before an edit, a note
-    typed under it, even one emoji), unless it has no text of its own (a message the bridge could
-    not read) or ours only renders each of its lines anew (see renders). Spacing, blank lines and
-    invisible characters do not count."""
-    if _text(theirs) == _text(mine) or is_placeholder(theirs):
+    typed under it, even one emoji), unless ours only renders each of its lines anew (see
+    renders). A line with no text of its own (the marker for a message the bridge could not read,
+    an attachment's bare line such as "[Voice note]") that ours shows with a text, transcript,
+    caption or file name counts too: it may be another message its sender sent that minute,
+    which the export lacks (deleted for everyone), so the file holding it is kept. Spacing, blank
+    lines and invisible characters do not count."""
+    if _text(theirs) == _text(mine):
         return False
     old = [x for x in map(match_text, theirs[2]) if x]
     new = [x for x in map(match_text, mine[2]) if x]
@@ -1051,26 +1057,27 @@ VAULT_LINK = re.compile(r"!?\[\[Attachments/(?:[^\]/|]{8}-)?([^\]/|]*)\]\]")
 def renders(old: str, new: str) -> bool:
     """new, a line of a newer export, shows all that old, the same line of an older one, shows:
     the same text; an attachment line spelled as another exporter version spells it ("[document:
-    a.pdf]" and "[document] [a.pdf]"); the bare line an exporter writes for an attachment, with a
-    transcript, caption or file name added after it ("[Voice note]" and "[Voice note] on my way",
-    "[Image]" and "[Image: the blue door]"), never words added after a caption or other text; or
-    a file it named, linked or shown now that the exporter has copied it into the vault ("[file:
-    a.pdf]" and "[file: [[Attachments/1a2b3c4d-a.pdf]]]")."""
+    a.pdf]" and "[document] [a.pdf]"); or a file it named, linked or shown now that the exporter
+    has copied it into the vault ("[file: a.pdf]" and "[file: [[Attachments/1a2b3c4d-a.pdf]]]").
+    Never words added (a transcript or caption after an attachment's bare line: see
+    other_version)."""
     if old == new:
         return True
     unlinked = VAULT_LINK.sub(r"\1", new)
     if old in (unlinked, "[file: %s]" % unlinked):
         return True
-    if bracket_kind(old) and bracket_kind(old) == bracket_kind(new):
-        a, b = attachment_words(old), attachment_words(new)
-        return a == b or (tuple(a) in BARE_ATTACHMENTS and b[:len(a)] == a)
+    if bracket_kind(old) in EXPORTER_KINDS and bracket_kind(old) == bracket_kind(new):
+        return attachment_words(old) == attachment_words(new)
     return False
 
 
-# The words of the line an exporter writes for an attachment with no transcript, caption or file
-# name (the bridge's renderMessageText; the iMessage exporter's "[Voice note]").
-BARE_ATTACHMENTS = {("voice", "note"), ("audio",), ("image",), ("video",), ("document",),
-                    ("sticker",), ("location",), ("contact",)}
+# The first words of the lines the exporters write in place of a message's text (every version of
+# the bridge's renderMessageText and its scrubber, and the iMessage exporter's attachment lines). A
+# text a member typed that opens with another bracketed word ("[Update] the venue opens at 7") is
+# text, never an attachment of that kind.
+EXPORTER_KINDS = {"voice", "audio", "image", "video", "document", "sticker", "location", "contact",
+                  "reaction", "poll", "event", "empty", "undecryptable", "unsupported", "redacted",
+                  "file", "attachment"}
 
 
 def attachment_words(text: str) -> list:
@@ -1101,11 +1108,14 @@ def alike(a: str, b: str) -> bool:
     """Two renderings of one message: the same kind of attachment or placeholder ("[Audio]" and
     "[Audio] transcript", "[document: a.pdf]" and "[document] [a.pdf]"), one text holding the
     other (a caption added), or most of the text the same (cleaned or edited). Short texts are
-    alike only when equal: "ok" and "okay" may be two messages."""
+    alike only when equal: "ok" and "okay" may be two messages. Two texts a member typed opening
+    with bracketed words (not EXPORTER_KINDS) are alike as texts are: "[Update] the venue opens at
+    7" and "[Reminder] the venue opens at 7" are one message edited, "[Update] the venue opens at
+    7" and "[Update] lunch is cancelled" two."""
     if a == b:
         return True
     kind_a, kind_b = bracket_kind(a), bracket_kind(b)
-    if kind_a and kind_b:
+    if kind_a and kind_b and {kind_a, kind_b} & EXPORTER_KINDS:
         return kind_a == kind_b
     if not a or not b:
         return (a or b).startswith("[")
@@ -1465,11 +1475,23 @@ class Mover:
         return target
 
     def keep_copy(self, src: Path, rel: Path) -> None:
-        """Tonight's export beside a vault file that holds more: one copy a day, which later runs
-        replace, never a new one each run."""
-        target = self.base / rel
-        target = target.with_name(f"{target.stem} (incoming shorter){target.suffix}")
-        os.replace(stage_text(target, None, src), target)
+        """Tonight's export beside a vault file that holds more, under a name of its own: nothing
+        in the moved folder is ever replaced. An export already kept there today is not kept
+        again."""
+        first = self.base / rel
+        first = first.with_name(f"{first.stem} (incoming shorter){first.suffix}")
+        data, target, n = src.read_bytes(), first, 2
+        while target.exists():
+            if target.read_bytes() == data:
+                return
+            target = first.with_name(f"{first.stem} ({n}){first.suffix}")
+            n += 1
+        staged = stage_text(target, None, src)
+        try:
+            os.rename(staged, target)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
         self.moved.append(f"incoming {rel} (shorter) -> {target}")
 
 
