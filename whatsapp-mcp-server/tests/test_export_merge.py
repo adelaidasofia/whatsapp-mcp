@@ -997,6 +997,30 @@ def test_one_shared_short_line_never_doubles_two_members_histories(tmp_path):
     assert "0 moved aside" in out
 
 
+def test_a_member_the_export_shows_under_two_ids_shows_once(tmp_path):
+    # The vault names a member; tonight's export labels half her lines by one id and half by
+    # another (a phone-number sender and a LID sender), as many under each.
+    vault, scratch = folders(tmp_path)
+    group = "120363000000000001@g.us"
+
+    def group_chat(label, ts):
+        days = {"2026-03-01": [(500 + k, label(k), "the line number %d Ana wrote about the plan" % k)
+                               for k in range(6)]}
+        return chat("Group Example", group, days, phone=None, chat_type="group", ts=ts)
+
+    (vault / "Group Example.md").write_bytes(
+        group_chat(lambda k: "Ana Example", 1797000000).encode("utf-8"))
+    tonight = group_chat(lambda k: "Unknown member aaaaaa" if k < 3 else "Unknown member a1a1a1",
+                         1797100000)
+    export(vault, scratch, {"Group Example.md": tonight})
+    assert len(messages(vault / "Group Example.md")) == 6
+
+    before = (vault / "Group Example.md").read_text(encoding="utf-8")
+    out = export(vault, scratch, {"Group Example.md": tonight})
+    assert (vault / "Group Example.md").read_text(encoding="utf-8") == before
+    assert "0 moved aside" in out
+
+
 def test_a_result_that_cannot_be_put_in_place_moves_nothing(tmp_path):
     vault, scratch = folders(tmp_path)
     old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})

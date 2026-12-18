@@ -928,8 +928,9 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
                     if theirs[j][1] != ours[i][1])
 
     def best(x, y) -> bool:
-        """y is x's one most-paired label, and x is y's."""
-        return all(n < cross[(x, y)] for (a, b), n in cross.items()
+        """No label pairs with x or y more than they pair with each other (a member the export
+        shows under two ids, on as many lines under each, pairs with both)."""
+        return all(n <= cross[(x, y)] for (a, b), n in cross.items()
                    if (a == x) != (b == y) and (a == x or b == y))
     held_ours = Counter(text for _, _, text, _ in ours)
     held_theirs = Counter(text for _, _, text, _ in theirs)
