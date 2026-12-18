@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -1265,7 +1266,7 @@ func exportOneUnit(db *sql.DB, outputDir string, u exportUnit, todayStr string) 
 			}
 		}
 
-		text := renderMessageText(m.msgType, m.text, m.transcript)
+		text := escapeLayoutLines(renderMessageText(m.msgType, m.text, m.transcript))
 		if text == "" {
 			continue
 		}
@@ -1357,6 +1358,32 @@ func exportOneUnit(db *sql.DB, outputDir string, u exportUnit, todayStr string) 
 		return writeResultEmpty, err
 	}
 	return writeResultWrote, nil
+}
+
+// layoutLine is a line that reads as the chat file's own layout: a day heading
+// ("## 2026-01-05", or a member's edited "### 2026-01-05") or a message line
+// ("**09:00 AM** Name: text"), after any backslashes an earlier escape put
+// before it.
+var layoutLine = regexp.MustCompile(`^\\*(#+[ \t]*\d{4}-\d{2}-\d{2}|\*\*\d{1,2}:\d{2} [AP]M\*\*)`)
+
+// escapeLayoutLines puts a backslash before each line of a message's text,
+// after the first, that would read as a day heading or a message line, so a
+// pasted agenda or a forwarded chat stays one message on its own day when the
+// file is read back (tickets#8494). Markdown shows "\## ..." as the line
+// itself. The first line follows "**time** Name: ", so it can never start a
+// line. A line that already starts with backslashes before such a line gets
+// one more, so the escape is always undone by taking one backslash off.
+func escapeLayoutLines(text string) string {
+	if !strings.Contains(text, "\n") {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	for i := 1; i < len(lines); i++ {
+		if layoutLine.MatchString(lines[i]) {
+			lines[i] = "\\" + lines[i]
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 // renderMessageText turns one stored message row into the text shown in the

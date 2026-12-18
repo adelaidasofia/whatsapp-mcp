@@ -1564,6 +1564,37 @@ def test_an_older_file_holding_a_pasted_day_in_the_chats_range_doubles_no_messag
             text = live
 
 
+def test_an_older_file_holding_a_pasted_agenda_unescaped_adds_no_message_to_the_new_export(tmp_path):
+    # tickets#8494: the bridge now writes a backslash before each line of a message's text that
+    # copies the chat file's layout (a day heading with any number of "#", a message line, or one of
+    # those already after backslashes). An older vault file holds the same lines unescaped. They are
+    # one message in both, so the merge reads the escaped lines as the text they stand for: no
+    # message of its own appears, now or on the next run.
+    pasted = ["agenda:\n### 2026-01-04\n**10:00 AM** Guest Sample: talk\nend",
+              "agenda:\n## 2026-01-04 (Sunday)\n\\## 2026-01-03\nend"]
+    escaped = ["agenda:\n\\### 2026-01-04\n\\**10:00 AM** Guest Sample: talk\nend",
+               "agenda:\n\\## 2026-01-04 (Sunday)\n\\\\## 2026-01-03\nend"]
+    for n, (old_text, new_text) in enumerate(zip(pasted, escaped)):
+        vault, scratch = folders(tmp_path / str(n))
+        days = {"2026-01-02": [(600, "You", "good morning")], "2026-01-05": [(1200, "Pat Example", "TEXT")]}
+        old = chat("Pat Example", PN, {d: [(m, w, old_text if t == "TEXT" else t) for m, w, t in v]
+                                       for d, v in days.items()})
+        (vault / "Pat Example.md").write_bytes(old.encode("utf-8"))
+        new = chat("Pat Example", PN, {d: [(m, w, new_text if t == "TEXT" else t) for m, w, t in v]
+                                       for d, v in days.items()}, ts=1797500000)
+        text = None
+        for _ in range(2):
+            export(vault, scratch, {"Pat Example.md": new})
+
+            live = (vault / "Pat Example.md").read_text(encoding="utf-8")
+            assert live.count("Guest Sample: talk") == (1 if n == 0 else 0), live
+            assert live.count("Pat Example: agenda:") == 1 and live.count("good morning") == 1
+            assert [h for h in live.split("\n") if h.startswith("## ")] == ["## 2026-01-02", "## 2026-01-05"]
+            assert "message_count: 2" in live  # the older file may be kept aside; no message is lost
+            assert text in (None, live)
+            text = live
+
+
 def test_an_export_pasting_its_first_days_heading_loses_no_message(tmp_path):
     # An exporter writes no note above a chat's first day, so in an export a dated line with the
     # first day's date further down is text, never the first day: the messages above it stay that

@@ -74,10 +74,13 @@ DAY = re.compile(r"## (\d{4}-\d{2}-\d{2})")
 # A day heading a member may have edited by hand: "#" marks, then the date ("## 2026-03-02
 # (Monday)", "### 2026-03-02").
 HEADING_DATE = re.compile(r"#+[ \t]*(\d{4}-\d{2}-\d{2})")
-# A line of a message's text that would read as a day heading, as a result is written: with a
-# backslash before it, which Markdown shows as the line itself (see render_body).
-ESCAPED_DAY = re.compile(r"^\\(## \d{4}-\d{2}-\d{2})$", re.M)
-MESSAGE = re.compile(r"\*\*(\d{1,2}):(\d{2}) ([AP]M)\*\* (.*)")
+# A line of a message's text that would read as the file's own layout, as an export or a result is
+# written: with a backslash before it (a day heading `## 2026-01-05`, a message line
+# `**09:00 AM** ...`, or the same after backslashes already in the text, which get one more). One
+# backslash comes off to read the text as it was written (see render_body and the bridge's
+# escapeLayoutLines).
+ESCAPED_DAY = re.compile(r"^\\(\\*(?:#+[ \t]*[0-9]{4}-[0-9]{2}-[0-9]{2}|\*\*[0-9]{1,2}:[0-9]{2} [AP]M\*\*))", re.M)
+MESSAGE = re.compile(r"\*\*([0-9]{1,2}):([0-9]{2}) ([AP]M)\*\* (.*)")
 HEADING = re.compile(r"(# (?:WhatsApp|iMessage): ).*")
 UNKNOWN_LABEL = re.compile(
     r"(?:Chat with an unknown (?:number|email address)|Group chat|Broadcast)"
