@@ -896,6 +896,34 @@ def test_another_chats_file_at_the_exports_path_is_moved_aside_never_overwritten
 
 @pytest.mark.skipif(not hasattr(os, "chflags") or not hasattr(stat, "UF_IMMUTABLE")
                     or os.geteuid() == 0, reason="needs a file its owner cannot replace")
+def test_two_members_sending_the_same_words_the_same_minute_both_stay(tmp_path):
+    # A group's vault copy holds one member's line; tonight's export (a re-paired phone whose
+    # history starts between the two) holds another member's same words that minute.
+    vault, scratch = folders(tmp_path)
+    group = "120363000000000001@g.us"
+
+    def group_chat(days, ts):
+        return chat("Group Example", group, days, phone=None, chat_type="group", ts=ts)
+
+    (vault / "Group Example.md").write_bytes(group_chat(
+        {"2026-03-01": [(600, "Bob Example", "Happy birthday!"), (700, "You", "thanks")]},
+        1797000000).encode("utf-8"))
+    tonight = group_chat(
+        {"2026-03-01": [(600, "Ana Example", "Happy birthday!"), (700, "You", "thanks")]},
+        1797100000)
+
+    export(vault, scratch, {"Group Example.md": tonight})
+    got = sorted((who, text) for _, _, who, text in messages(vault / "Group Example.md"))
+    assert got == [("Ana Example", "Happy birthday!"), ("Bob Example", "Happy birthday!"),
+                   ("You", "thanks")]
+
+    before = (vault / "Group Example.md").read_text(encoding="utf-8")
+    shutil.rmtree(scratch)
+    out = export(vault, scratch, {"Group Example.md": tonight})  # the next scheduled run
+    assert (vault / "Group Example.md").read_text(encoding="utf-8") == before
+    assert "0 moved aside" in out
+
+
 def test_a_result_that_cannot_be_put_in_place_moves_nothing(tmp_path):
     vault, scratch = folders(tmp_path)
     old = chat("Pat Example", PN, {"2026-01-05": [(600, "Pat Example", "january")]})

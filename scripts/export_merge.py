@@ -914,6 +914,25 @@ def compare(ours: list, theirs: list, shift: int, used: list = None, beside: lis
     for offset in offsets:
         exact(lambda t, s, x: (t, s, x), offset)
         exact(lambda t, s, x: (t, x, s == "You"), offset)
+    # In a group, the same text in the same minute under two names is one member under two labels
+    # only when one label is the exporter's id for a member (MEMBER_ID), or the copy's label pairs
+    # with that one other name on two lines or more and with no third. Two members who sent the
+    # same words that minute ("Happy birthday!") stay two messages.
+    cross = Counter((theirs[j][1], ours[i][1]) for j, i in partner.items()
+                    if theirs[j][1] != ours[i][1])
+    targets = defaultdict(set)
+    for x, y in cross:
+        targets[x].add(y)
+    for j, i in list(partner.items()):
+        x, y = theirs[j][1], ours[i][1]
+        if x == y or MEMBER_ID.fullmatch(x) or MEMBER_ID.fullmatch(y):
+            continue
+        if cross[(x, y)] >= 2 and len(targets[x]) == 1:
+            continue
+        del partner[j], at[j]
+        used[i] = False
+        left.append(j)
+    left.sort()
     across = defaultdict(Counter)  # the copy's label -> the labels of ours its lines paired with
     back = defaultdict(Counter)  # our label -> the copy's labels its lines paired with
     for j, i in partner.items():
