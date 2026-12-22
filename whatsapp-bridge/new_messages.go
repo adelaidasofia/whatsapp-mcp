@@ -80,7 +80,8 @@ func (s *Server) handleNewMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.IsFromMe = fromMe == 1
-		m.ChatName, _ = Scrub(m.ChatName)
+		// Whoever made the group chose its name: cleaned as in a draft's preview.
+		m.ChatName = groupSubjectLabel(m.ChatName)
 		m.QuotedText, _ = Scrub(m.QuotedText)
 		if m.Transcript != nil {
 			scrubbed, _ := Scrub(*m.Transcript)

@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **`list_new_messages`: what arrived in every chat since you last looked.** Oldest first, with a cursor for the next call (`GET /api/messages/new`). It follows the order messages arrived in (`messages.received_at`, migration 010), so one that was sent while the bridge was offline is still new when it arrives, and synced history is not.
+- **`send_file` and `send_audio_message`.** The bridge could already send both; no tool offered it. Both make a draft, like every other send.
 - **`send_typing_indicator` takes `recording`**, which shows "recording audio...".
 - **`mark_chat_read` works without message ids**: it marks what others wrote in the chat in the last 24 hours.
 

@@ -93,3 +93,16 @@ func TestNewMessagesRefusesAForeignCursor(t *testing.T) {
 		t.Errorf("a message id as the cursor: %d", rec.Code)
 	}
 }
+
+func TestNewMessagesCleanTheChatsName(t *testing.T) {
+	b, db, _ := revokeBridge(t)
+	receive(b, revokeGroup, revokeOther, false, "A", 1_790_000_100, &waE2E.Message{Conversation: proto.String("hola")})
+	if _, err := db.Exec(`INSERT INTO chats (jid, name, chat_type, created_at, updated_at) VALUES (?, ?, 'group', 0, 0)
+		ON CONFLICT(jid) DO UPDATE SET name = excluded.name, chat_type = 'group'`, revokeGroup.String(), "Equipo\n\u202ede   prueba"); err != nil {
+		t.Fatal(err)
+	}
+	got := newMessages(t, db, "")
+	if len(got.Messages) != 1 || got.Messages[0].ChatName != "Equipo de prueba" {
+		t.Errorf("the chat's name isn't cleaned: %+v", got.Messages)
+	}
+}
