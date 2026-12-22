@@ -13,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
@@ -349,17 +348,14 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	case "reaction":
-		var targetFromMe int
-		_ = s.db.QueryRowContext(r.Context(),
-			`SELECT is_from_me FROM messages WHERE id = ?`, quotedID,
-		).Scan(&targetFromMe)
+		key, keyErr := reactionKey(r.Context(), s.db, recipient, quotedID)
+		if keyErr != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "cannot react to this message", Details: keyErr.Error()})
+			return
+		}
 		msg = &waE2E.Message{
 			ReactionMessage: &waE2E.ReactionMessage{
-				Key: &waCommon.MessageKey{
-					RemoteJID: proto.String(recipientJID),
-					FromMe:    proto.Bool(targetFromMe == 1),
-					ID:        proto.String(quotedID),
-				},
+				Key:               key,
 				Text:              proto.String(reactionEmoji),
 				SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
 			},
