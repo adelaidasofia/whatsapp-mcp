@@ -487,17 +487,25 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 	}
 	persistText, persistType := extractContentFromProto(msg)
 	mfields, _ := extractDownloadableFieldsFromProto(msg)
+	quoted := quoteFrom(msg)
+	if quoted.MessageID != "" {
+		_ = s.db.QueryRowContext(persistCtx,
+			`SELECT COALESCE(content_text, '') FROM messages WHERE id = ? AND is_deleted = 0`, quoted.MessageID,
+		).Scan(&quoted.Text)
+	}
 	scrubbed, flags := Scrub(persistText)
 	_, err = s.db.ExecContext(persistCtx, `
 		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json,
-			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime,
+			quoted_message_id, quoted_sender_jid, quoted_text)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING
 	`, whatsappID, recipientJID, senderJID, nullString(s.bridge.client.Store.PushName), sentAt, persistType,
 		persistText, Normalize(persistText), scrubbed, ScrubFlagsJSON(flags),
 		mfields.MediaKey, mfields.MediaDirectPath, mfields.MediaURL,
 		mfields.MediaEncSHA, mfields.MediaSHA, mfields.MediaFileLength,
-		mfields.MediaKeyTimestamp, mfields.MediaMime)
+		mfields.MediaKeyTimestamp, mfields.MediaMime,
+		nullString(quoted.MessageID), nullString(quoted.SenderJID), nullString(quoted.Text))
 	if err != nil {
 		log.Printf("sent-message persist failed: %v", err)
 	}
