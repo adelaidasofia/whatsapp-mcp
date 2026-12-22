@@ -44,7 +44,9 @@ Claude can:
 - Search messages with accent-insensitive, typo-tolerant matching
 - Transcribe voice notes locally via `whisper.cpp` (language detected per note). Off until you say yes; Claude offers it once, and `python3 whatsapp-mcp-server/enable_transcription.py` turns it on in one step
 - Resolve LID (Linked IDentifier) names instead of numeric placeholders
-- Send text messages, reactions, and reply-quotes, with a mandatory `confirm_send` step between draft and delivery
+- Pick up what arrived in every chat since it last looked
+- See which message a reply answers, with the text it quotes
+- Send text messages, files, voice notes, reactions, and reply-quotes, with a mandatory `confirm_send` step between draft and delivery
 - Pull matching CRM context from your Obsidian vault when reading a chat
 - See only prompt-injection-scrubbed message text, never raw adversarial input
 
@@ -55,7 +57,7 @@ Everything runs locally on your machine. No cloud sync. No telemetry. Optional O
 Two components, both local:
 
 - **`whatsapp-bridge/`** (Go). Binds to 127.0.0.1 only. Wraps `whatsmeow` for the WhatsApp Web multidevice protocol. Owns SQLite persistence with SQLCipher encryption. Handles QR and pairing-code auth (live-refreshing terminal QR with Windows-safe rendering, plus a headless auth API — `GET /api/auth/qr`, `POST /api/auth/pair-phone`, `POST /api/auth/reconnect` — so a GUI or supervisor can drive pairing without a terminal), media up/download, session recovery from `StreamReplaced` conflicts, call history capture. Exposes a REST API the Python MCP layer consumes.
-- **`whatsapp-mcp-server/`** (Python, FastMCP). Consumes the Go bridge REST API. Exposes 11 MCP tools to Claude: full read surface (chats, messages, contacts), accent-insensitive search, presence (typing, online, mark-read), and text-send + reactions + reply-quotes with mandatory `confirm_send`. Runs via `uv` and stdio transport.
+- **`whatsapp-mcp-server/`** (Python, FastMCP). Consumes the Go bridge REST API. Exposes 18 MCP tools to Claude: full read surface (chats, messages, contacts), accent-insensitive search, presence (typing, online, mark-read), and sending text, files, voice notes, reactions and reply-quotes with mandatory `confirm_send`. Runs via `uv` and stdio transport.
 
 ## Install
 
