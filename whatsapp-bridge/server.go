@@ -54,6 +54,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/chats", s.handleListChats)
 	s.mux.HandleFunc("GET /api/messages", s.handleListMessages)
+	s.mux.HandleFunc("GET /api/messages/new", s.handleNewMessages)
 	s.mux.HandleFunc("GET /api/contacts/search", s.handleSearchContacts)
 	s.mux.HandleFunc("GET /api/aliases", s.handleAliases)
 	s.mux.HandleFunc("GET /api/groups", s.handleListGroups)

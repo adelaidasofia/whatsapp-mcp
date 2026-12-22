@@ -460,8 +460,10 @@ func (b *Bridge) onMessage(evt *events.Message) {
 	_, err = b.db.Exec(`
 		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json,
 			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime, raw_type,
-			quoted_message_id, quoted_sender_jid, quoted_text)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			quoted_message_id, quoted_sender_jid, quoted_text, received_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+			-- Always past the last one, also when the clock steps back (migrations/010).
+			MAX(?, 1 + COALESCE((SELECT MAX(received_at) FROM messages), 0)))
 		ON CONFLICT(id) DO UPDATE SET
 			type = excluded.type,
 			content_text = excluded.content_text,
@@ -483,7 +485,9 @@ func (b *Bridge) onMessage(evt *events.Message) {
 			media_mime = excluded.media_mime,
 			quoted_message_id = excluded.quoted_message_id,
 			quoted_sender_jid = excluded.quoted_sender_jid,
-			quoted_text = excluded.quoted_text
+			quoted_text = excluded.quoted_text,
+			-- A placeholder a retry recovered is news only now.
+			received_at = excluded.received_at
 		WHERE messages.content_text LIKE ?
 		  AND (COALESCE(excluded.content_text, '') <> '' OR excluded.type <> 'system')
 	`, id, chatJID, senderJID, senderDisplay, ts, msgType, content, normalized,
@@ -491,7 +495,7 @@ func (b *Bridge) onMessage(evt *events.Message) {
 		mfields.MediaKey, mfields.MediaDirectPath, mfields.MediaURL,
 		mfields.MediaEncSHA, mfields.MediaSHA, mfields.MediaFileLength,
 		mfields.MediaKeyTimestamp, mfields.MediaMime, rawTypeNullable(msgType, content),
-		nullString(quoted.MessageID), nullString(quoted.SenderJID), nullString(quoted.Text),
+		nullString(quoted.MessageID), nullString(quoted.SenderJID), nullString(quoted.Text), time.Now().UnixMilli(),
 		undecryptablePrefix+"%")
 	if err != nil {
 		log.Printf("onMessage: message insert failed: %v", err)
