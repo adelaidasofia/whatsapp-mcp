@@ -96,6 +96,7 @@ Key variables:
 | `WHATSAPP_BRIDGE_PORT` | `8080` | Go bridge REST API port |
 | `WHATSAPP_DB_PATH` | `$HOME/.claude/whatsapp-mcp/store/messages.db` | Encrypted SQLite database |
 | `WHATSAPP_MEDIA_PATH` | `$HOME/.claude/whatsapp-mcp/media/` | Media file storage |
+| `WHATSAPP_OUTBOX_PATH` | empty | The one folder on this computer that `send_file` and `send_audio_message` may take a file from, for example `$HOME/WhatsApp-outbox`. Create it, set it in the bridge's `.env`, and restart the bridge. Links are followed before the check, so a link that leads out of the folder is refused. When unset, neither tool can send a file from disk. The draft's preview shows the file's full path and size. It limits those tools (`outbox_file` in `POST /api/sends`), not a script of yours that calls the bridge with `file_path` |
 | `WHATSAPP_VAULT_CRM_PATH` | empty | Absolute path to your vault CRM folder for auto-injection (e.g., Obsidian `👤 CRM/`). When unset, CRM injection is disabled. |
 | `WHATSAPP_WHISPER_BACKEND` | `off` | `off` (zero-config boot), `local-cpp` (private, needs a whisper model), or `openai-api` (opt-in) |
 | `WHATSAPP_WHISPER_API_KEY` | empty | Required only when backend is `openai-api` |
