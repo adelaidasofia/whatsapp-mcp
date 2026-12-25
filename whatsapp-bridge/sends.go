@@ -119,15 +119,15 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 		switch fileSourceCount(req) {
 		case 0:
 			writeJSON(w, http.StatusBadRequest, errorResponse{
-				Error:   fmt.Sprintf("file_path, file_base64 or file_url required for send_type=%s", req.SendType),
-				Details: "file_path names a file on the bridge host; file_base64 carries the bytes inline for clients with no filesystem here; file_url is an https link the bridge downloads itself",
+				Error:   fmt.Sprintf("file_path, file_base64, file_url or outbox_file required for send_type=%s", req.SendType),
+				Details: "file_path names a file on the bridge host; file_base64 carries the bytes inline for clients with no filesystem here; file_url is an https link the bridge downloads itself; outbox_file names a file in the WHATSAPP_OUTBOX_PATH folder",
 			})
 			return
 		case 1:
 			// The one valid shape.
 		default:
 			writeJSON(w, http.StatusBadRequest, errorResponse{
-				Error: "pass exactly one of file_path, file_base64 or file_url",
+				Error: "pass exactly one of file_path, file_base64, file_url or outbox_file",
 			})
 			return
 		}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 
 import pytest
@@ -81,9 +80,10 @@ async def test_a_file_draft_asks_for_the_file_from_the_outbox_folder(bridge):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool", ["send_file", "send_audio_message"])
-async def test_a_draft_cannot_name_an_address_to_download(bridge, tool):
+@pytest.mark.parametrize("source", [{"file_url": "https://example.com/a.ogg"}, {"file_base64": "aGk="}])
+async def test_a_draft_takes_only_a_file_the_person_can_open(bridge, tool, source):
     with pytest.raises(TypeError):
-        await getattr(main, tool)(MINE, file_url="https://example.com/a.ogg")
+        await getattr(main, tool)(MINE, "a.ogg", **source)
     assert bridge == []
 
 
@@ -106,9 +106,8 @@ async def test_a_file_draft_stays_in_the_workspace(bridge, tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_the_audit_log_leaves_out_the_files_bytes(bridge, monkeypatch):
+async def test_the_audit_log_names_the_file_and_leaves_out_the_caption(bridge, monkeypatch):
     logged = []
     monkeypatch.setattr(main, "_audit", lambda *a, **k: logged.append(a))
-    data = base64.b64encode(b"private").decode()
-    await main.send_file(MINE, file_base64=data, filename="a.txt", caption="secret words")
-    assert data not in repr(logged) and "secret words" not in repr(logged) and "a.txt" in repr(logged)
+    await main.send_file(MINE, "a.txt", caption="secret words")
+    assert "secret words" not in repr(logged) and "a.txt" in repr(logged)

@@ -1161,7 +1161,7 @@ async def _draft_media(tool: str, recipient_jid: str, body: dict[str, Any]) -> d
     """Draft a file or voice note. The audit log names the file, not its content."""
     start = time.time()
     body = {"recipient_jid": recipient_jid, **{k: v for k, v in body.items() if v not in (None, "", False)}}
-    logged = {k: v for k, v in body.items() if k not in ("file_base64", "caption")}
+    logged = {k: v for k, v in body.items() if k != "caption"}
     try:
         scope = _chat_scope()
         family = await _require_in_scope(scope, recipient_jid)
@@ -1178,8 +1178,7 @@ async def _draft_media(tool: str, recipient_jid: str, body: dict[str, Any]) -> d
 @mcp.tool()
 async def send_file(
     recipient_jid: str,
-    file_path: str | None = None,
-    file_base64: str | None = None,
+    file_path: str,
     filename: str | None = None,
     caption: str | None = None,
     as_document: bool = False,
@@ -1187,15 +1186,14 @@ async def send_file(
     """Create a DRAFT that sends a file: a picture, a PDF, any document. Does
     NOT send until confirm_send is called, and nothing is uploaded before that.
 
-    Give either file_path or file_base64.
-
     Args:
         recipient_jid: The chat JID (direct or group).
         file_path: A file in the outbox folder on the machine the WhatsApp
             bridge runs on: its full path, or its name in that folder. The
             bridge refuses any other file, and every file until the person
-            sets that folder with WHATSAPP_OUTBOX_PATH.
-        file_base64: The bytes themselves, for something small. Give filename too.
+            sets that folder with WHATSAPP_OUTBOX_PATH. To send a file you
+            made, save it there first, so the person can open it before
+            agreeing.
         filename: The name the recipient sees. Defaults to the file's own.
         caption: Text shown with the file.
         as_document: Send a picture as a document, which keeps its original
@@ -1209,7 +1207,6 @@ async def send_file(
     return await _draft_media("send_file", recipient_jid, {
         "send_type": "file",
         "outbox_file": file_path,
-        "file_base64": file_base64,
         "filename": filename,
         "caption": caption,
         "as_document": as_document,
@@ -1219,21 +1216,18 @@ async def send_file(
 @mcp.tool()
 async def send_audio_message(
     recipient_jid: str,
-    file_path: str | None = None,
-    file_base64: str | None = None,
+    file_path: str,
     as_attachment: bool = False,
 ) -> dict[str, Any]:
     """Create a DRAFT voice note from an audio file. Does NOT send until
     confirm_send is called.
 
-    Give either file_path or file_base64. WhatsApp plays
-    Ogg/Opus as a voice note; the bridge converts anything else with ffmpeg,
+    WhatsApp plays Ogg/Opus as a voice note; the bridge converts anything else with ffmpeg,
     which must be installed where it runs.
 
     Args:
         recipient_jid: The chat JID (direct or group).
         file_path: A file in the outbox folder, as in send_file.
-        file_base64: The bytes themselves, for something short.
         as_attachment: Send it as an audio file instead of a voice note.
 
     Returns a draft_id and a preview with the file's size and full path. Show
@@ -1242,7 +1236,6 @@ async def send_audio_message(
     return await _draft_media("send_audio_message", recipient_jid, {
         "send_type": "audio",
         "outbox_file": file_path,
-        "file_base64": file_base64,
         "voice_note": not as_attachment,
     })
 

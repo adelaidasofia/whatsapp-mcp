@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -560,6 +562,25 @@ func TestOutboxFileFollowsLinksBeforeChecking(t *testing.T) {
 	cfg.OutboxPath = link
 	if _, err := fromOutbox(t, cfg, filepath.Join(link, "plan.txt")); err != nil {
 		t.Errorf("a file in a linked folder: %v", err)
+	}
+}
+
+// A junction is a folder link anyone can make on Windows, and EvalSymlinks
+// does not follow it.
+func TestOutboxFileIsRefusedThroughAWindowsJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions exist only on Windows")
+	}
+	cfg, secret := outboxConfig(t)
+	junction := filepath.Join(cfg.OutboxPath, "photos")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", junction, filepath.Dir(secret)).CombinedOutput(); err != nil {
+		t.Fatalf("mklink: %v (%s)", err, out)
+	}
+	if _, err := os.ReadFile(filepath.Join(junction, "id_rsa")); err != nil {
+		t.Fatalf("precondition: the junction leads to the file: %v", err)
+	}
+	if _, err := fromOutbox(t, cfg, filepath.Join("photos", "id_rsa")); err == nil {
+		t.Error("a junction out of the folder was followed")
 	}
 }
 
