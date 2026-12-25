@@ -19,6 +19,11 @@ type Config struct {
 	BackupPath string
 	EncryptDB  bool
 
+	// OutboxPath (WHATSAPP_OUTBOX_PATH) is the one folder a draft's
+	// outbox_file may come from, which is how the MCP tools name a file.
+	// Empty by default: they then send no file from this computer.
+	OutboxPath string
+
 	// BackupIntervalHours is how often the store is snapshotted into
 	// BackupPath; 0 disables backups. BackupKeep is how many snapshots survive
 	// retention. See backup.go.
@@ -124,6 +129,7 @@ func LoadConfig() (*Config, error) {
 		DBPath:     expandPath(getenv("WHATSAPP_DB_PATH", filepath.Join(defaultRoot, "store", "messages.db")), home),
 		MediaPath:  expandPath(getenv("WHATSAPP_MEDIA_PATH", filepath.Join(defaultRoot, "media")), home),
 		BackupPath: expandPath(getenv("WHATSAPP_BACKUP_PATH", filepath.Join(defaultRoot, "store", "backups")), home),
+		OutboxPath: expandPath(getenv("WHATSAPP_OUTBOX_PATH", ""), home),
 		// 0 (disabled) by default: this duplicates a private message store,
 		// so an upgrade must not silently start writing extra copies of it
 		// on existing installs. Opt in with WHATSAPP_BACKUP_INTERVAL_HOURS.

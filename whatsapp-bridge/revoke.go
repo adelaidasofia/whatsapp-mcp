@@ -96,6 +96,11 @@ func (b *Bridge) applyRevoke(chatJID string, isGroup, revokerFromMe bool, revoke
 		// A broadcast tombstone could not be checked against its sender later.
 		if !broadcast {
 			b.storeRevokeTombstone(chatJID, revokerFromMe, targetID, ts)
+			aliases, err := resolveAliases(context.Background(), b.db, chatJID)
+			if err != nil {
+				aliases = []string{chatJID}
+			}
+			forgetQuotedText(b.db, targetID, aliases...)
 		}
 		return false
 	}
@@ -141,7 +146,10 @@ func (b *Bridge) applyRevoke(chatJID string, isGroup, revokerFromMe bool, revoke
 		       media_enc_sha256 = NULL,
 		       media_sha256 = NULL,
 		       media_file_length = NULL,
-		       media_key_timestamp = NULL
+		       media_key_timestamp = NULL,
+		       quoted_message_id = NULL,
+		       quoted_sender_jid = NULL,
+		       quoted_text = NULL
 		 WHERE id = ? AND is_deleted = 0
 	`, targetID)
 	if err != nil {
@@ -154,6 +162,7 @@ func (b *Bridge) applyRevoke(chatJID string, isGroup, revokerFromMe bool, revoke
 	if _, err := b.db.Exec(`DELETE FROM media_downloads WHERE message_id = ?`, targetID); err != nil {
 		log.Printf("revoke: forgetting the downloaded file failed: %v", err)
 	}
+	forgetQuotedText(b.db, targetID)
 	b.removeMediaFile(mediaPath)
 
 	// The deletion is the chat's newest activity, never an older one.

@@ -32,6 +32,7 @@ import (
 	"context"
 	"log"
 	"strings"
+	"time"
 
 	"go.mau.fi/whatsmeow/types/events"
 )
@@ -174,11 +175,11 @@ func (b *Bridge) onUndecryptableMessage(evt *events.UndecryptableMessage) {
 	}
 
 	res, err := b.db.Exec(`
-		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json, raw_type)
-		VALUES (?, ?, ?, ?, ?, 'system', ?, ?, ?, ?, NULL, ?)
+		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json, raw_type, received_at)
+		VALUES (?, ?, ?, ?, ?, 'system', ?, ?, ?, ?, NULL, ?, `+nextReceivedAt+`)
 		ON CONFLICT(id) DO NOTHING
 	`, id, chatJID, senderJID, senderDisplay, ts, marker, Normalize(marker),
-		boolToInt(evt.Info.IsFromMe), marker, rawTypeNullable("system", marker))
+		boolToInt(evt.Info.IsFromMe), marker, rawTypeNullable("system", marker), time.Now().UnixMilli())
 	if err != nil {
 		log.Printf("onUndecryptableMessage: message insert failed: %v", err)
 		return

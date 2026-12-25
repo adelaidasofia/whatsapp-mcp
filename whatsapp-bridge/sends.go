@@ -7,13 +7,11 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/google/uuid"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
@@ -42,8 +40,8 @@ type createDraftRequest struct {
 	ReactionEmoji   string `json:"reaction_emoji,omitempty"`  // for reaction: the emoji (e.g., "❤️")
 	ReactionTarget  string `json:"reaction_target,omitempty"` // for reaction: the message ID being reacted to
 
-	// Media (send_type "file" or "audio"). Exactly one of FilePath, FileBase64
-	// or FileURL must be set: a local client can name a path on this machine, a
+	// Media (send_type "file" or "audio"). Exactly one of FilePath, FileBase64,
+	// FileURL or OutboxFile must be set: a local client can name a path on this machine, a
 	// remote one has no filesystem here and can only send small content inline,
 	// and anything larger than the context can carry arrives as a URL the
 	// bridge downloads itself (see fetch_url.go).
@@ -53,6 +51,13 @@ type createDraftRequest struct {
 	Filename   string `json:"filename,omitempty"`   // shown to the recipient; required with file_base64 for documents
 	MediaMIME  string `json:"media_mime,omitempty"` // overrides extension/sniffing when the caller knows better
 	Caption    string `json:"caption,omitempty"`    // rendered under an image or video
+
+	// OutboxFile names a file inside WHATSAPP_OUTBOX_PATH, by full path or by
+	// its name in that folder, and is refused anywhere else. The MCP tools use
+	// it instead of FilePath: there an AI picks the file, and a message could
+	// have told it which. A bridge that does not know the field finds no
+	// source and refuses the draft.
+	OutboxFile string `json:"outbox_file,omitempty"`
 
 	// AsDocument forces the document path for something that would otherwise
 	// be sent as an image. WhatsApp recompresses images; a document keeps the
@@ -114,15 +119,15 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 		switch fileSourceCount(req) {
 		case 0:
 			writeJSON(w, http.StatusBadRequest, errorResponse{
-				Error:   fmt.Sprintf("file_path, file_base64 or file_url required for send_type=%s", req.SendType),
-				Details: "file_path names a file on the bridge host; file_base64 carries the bytes inline for clients with no filesystem here; file_url is an https link the bridge downloads itself",
+				Error:   fmt.Sprintf("file_path, file_base64, file_url or outbox_file required for send_type=%s", req.SendType),
+				Details: "file_path names a file on the bridge host; file_base64 carries the bytes inline for clients with no filesystem here; file_url is an https link the bridge downloads itself; outbox_file names a file in the WHATSAPP_OUTBOX_PATH folder",
 			})
 			return
 		case 1:
 			// The one valid shape.
 		default:
 			writeJSON(w, http.StatusBadRequest, errorResponse{
-				Error: "pass exactly one of file_path, file_base64 or file_url",
+				Error: "pass exactly one of file_path, file_base64, file_url or outbox_file",
 			})
 			return
 		}
@@ -215,11 +220,11 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 		// identifier instead of the real filename defeats that. It is the
 		// same string that goes into media_filename, so what is approved and
 		// what is delivered cannot drift apart.
-		shown := media.Filename
-		if shown == "" || shown == "." {
-			shown = filepath.Base(media.Path)
-		}
-		preview = fmt.Sprintf("%s, %s", kind, shown)
+		//
+		// Beside it goes where the bytes came from and how many there are: the
+		// type is guessed from that name, so a private file sent as
+		// "photo.jpg" would otherwise read as a photo.
+		preview = fmt.Sprintf("%s, %s", kind, media.describe())
 		if req.Caption != "" {
 			preview += " — " + truncate(req.Caption, 120)
 		}
@@ -349,17 +354,14 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	case "reaction":
-		var targetFromMe int
-		_ = s.db.QueryRowContext(r.Context(),
-			`SELECT is_from_me FROM messages WHERE id = ?`, quotedID,
-		).Scan(&targetFromMe)
+		key, keyErr := reactionKey(r.Context(), s.db, recipient, quotedID)
+		if keyErr != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "cannot react to this message", Details: keyErr.Error()})
+			return
+		}
 		msg = &waE2E.Message{
 			ReactionMessage: &waE2E.ReactionMessage{
-				Key: &waCommon.MessageKey{
-					RemoteJID: proto.String(recipientJID),
-					FromMe:    proto.Bool(targetFromMe == 1),
-					ID:        proto.String(quotedID),
-				},
+				Key:               key,
 				Text:              proto.String(reactionEmoji),
 				SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
 			},
@@ -487,17 +489,24 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 	}
 	persistText, persistType := extractContentFromProto(msg)
 	mfields, _ := extractDownloadableFieldsFromProto(msg)
+	quoted := quoteFrom(msg)
+	if quoted.MessageID != "" {
+		quoted.Text = storedTextIn(persistCtx, s.db, quoted.MessageID,
+			appendNew(s.jidFamily(persistCtx, recipientJID), recipientJID))
+	}
 	scrubbed, flags := Scrub(persistText)
 	_, err = s.db.ExecContext(persistCtx, `
 		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json,
-			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime,
+			quoted_message_id, quoted_sender_jid, quoted_text)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING
 	`, whatsappID, recipientJID, senderJID, nullString(s.bridge.client.Store.PushName), sentAt, persistType,
 		persistText, Normalize(persistText), scrubbed, ScrubFlagsJSON(flags),
 		mfields.MediaKey, mfields.MediaDirectPath, mfields.MediaURL,
 		mfields.MediaEncSHA, mfields.MediaSHA, mfields.MediaFileLength,
-		mfields.MediaKeyTimestamp, mfields.MediaMime)
+		mfields.MediaKeyTimestamp, mfields.MediaMime,
+		nullString(quoted.MessageID), nullString(quoted.SenderJID), nullString(quoted.Text))
 	if err != nil {
 		log.Printf("sent-message persist failed: %v", err)
 	}

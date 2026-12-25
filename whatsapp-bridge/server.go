@@ -54,6 +54,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.HandleFunc("GET /api/chats", s.handleListChats)
 	s.mux.HandleFunc("GET /api/messages", s.handleListMessages)
+	s.mux.HandleFunc("GET /api/messages/new", s.handleNewMessages)
 	s.mux.HandleFunc("GET /api/contacts/search", s.handleSearchContacts)
 	s.mux.HandleFunc("GET /api/aliases", s.handleAliases)
 	s.mux.HandleFunc("GET /api/groups", s.handleListGroups)
@@ -573,6 +574,8 @@ type messageRow struct {
 	IsFromMe      bool    `json:"is_from_me"`
 	Transcript    *string `json:"voice_note_transcript,omitempty"`
 	QuotedID      string  `json:"quoted_message_id,omitempty"`
+	QuotedSender  string  `json:"quoted_sender_jid,omitempty"`
+	QuotedText    string  `json:"quoted_text,omitempty"`
 }
 
 type messageListResponse struct {
@@ -648,7 +651,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 	query := fmt.Sprintf(`
 		SELECT id, chat_jid, COALESCE(sender_jid, ''), COALESCE(sender_display, ''), timestamp, type,
 		       COALESCE(scrubbed_text, COALESCE(content_text, '')),
-		       is_from_me, voice_note_transcript, COALESCE(quoted_message_id, '')
+		       is_from_me, voice_note_transcript, COALESCE(quoted_message_id, ''), COALESCE(quoted_sender_jid, ''), COALESCE(quoted_text, '')
 		FROM messages
 		WHERE %s AND is_deleted = 0
 		ORDER BY timestamp DESC, id DESC
@@ -667,7 +670,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		var m messageRow
 		var fromMe int
 		if err := rows.Scan(&m.ID, &m.ChatJID, &m.SenderJID, &m.SenderDisplay, &m.Timestamp, &m.Type,
-			&m.ContentText, &fromMe, &m.Transcript, &m.QuotedID); err != nil {
+			&m.ContentText, &fromMe, &m.Transcript, &m.QuotedID, &m.QuotedSender, &m.QuotedText); err != nil {
 			continue
 		}
 		m.IsFromMe = fromMe == 1
@@ -677,6 +680,9 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 			scrubbed, _ := Scrub(*m.Transcript)
 			m.Transcript = &scrubbed
 		}
+		// The quoted copy is words from outside as well.
+		m.QuotedText, _ = Scrub(m.QuotedText)
+		m.QuotedID, m.QuotedSender = plainQuoteRef(m.QuotedID, m.QuotedSender)
 		out.Messages = append(out.Messages, m)
 	}
 	out.Count = len(out.Messages)
