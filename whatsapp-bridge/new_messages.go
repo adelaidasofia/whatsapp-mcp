@@ -16,6 +16,12 @@ import (
 
 const newMessagesMax = 200
 
+// nextReceivedAt is the SQL for a new row's received_at, given the clock in
+// milliseconds: always past the last one, also when the clock steps back
+// (migrations/010). The WHERE lets SQLite use the partial index; without it
+// every message that arrives reads the whole table.
+const nextReceivedAt = `MAX(?, 1 + COALESCE((SELECT MAX(received_at) FROM messages WHERE received_at IS NOT NULL), 0))`
+
 type newMessageRow struct {
 	messageRow
 	ChatName string `json:"chat_name,omitempty"`
@@ -83,6 +89,7 @@ func (s *Server) handleNewMessages(w http.ResponseWriter, r *http.Request) {
 		// Whoever made the group chose its name: cleaned as in a draft's preview.
 		m.ChatName = groupSubjectLabel(m.ChatName)
 		m.QuotedText, _ = Scrub(m.QuotedText)
+		m.QuotedID, m.QuotedSender = plainQuoteRef(m.QuotedID, m.QuotedSender)
 		if m.Transcript != nil {
 			scrubbed, _ := Scrub(*m.Transcript)
 			m.Transcript = &scrubbed

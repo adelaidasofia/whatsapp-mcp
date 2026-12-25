@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -41,8 +40,8 @@ type createDraftRequest struct {
 	ReactionEmoji   string `json:"reaction_emoji,omitempty"`  // for reaction: the emoji (e.g., "❤️")
 	ReactionTarget  string `json:"reaction_target,omitempty"` // for reaction: the message ID being reacted to
 
-	// Media (send_type "file" or "audio"). Exactly one of FilePath, FileBase64
-	// or FileURL must be set: a local client can name a path on this machine, a
+	// Media (send_type "file" or "audio"). Exactly one of FilePath, FileBase64,
+	// FileURL or OutboxFile must be set: a local client can name a path on this machine, a
 	// remote one has no filesystem here and can only send small content inline,
 	// and anything larger than the context can carry arrives as a URL the
 	// bridge downloads itself (see fetch_url.go).
@@ -52,6 +51,13 @@ type createDraftRequest struct {
 	Filename   string `json:"filename,omitempty"`   // shown to the recipient; required with file_base64 for documents
 	MediaMIME  string `json:"media_mime,omitempty"` // overrides extension/sniffing when the caller knows better
 	Caption    string `json:"caption,omitempty"`    // rendered under an image or video
+
+	// OutboxFile names a file inside WHATSAPP_OUTBOX_PATH, by full path or by
+	// its name in that folder, and is refused anywhere else. The MCP tools use
+	// it instead of FilePath: there an AI picks the file, and a message could
+	// have told it which. A bridge that does not know the field finds no
+	// source and refuses the draft.
+	OutboxFile string `json:"outbox_file,omitempty"`
 
 	// AsDocument forces the document path for something that would otherwise
 	// be sent as an image. WhatsApp recompresses images; a document keeps the
@@ -214,11 +220,11 @@ func (s *Server) handleCreateDraft(w http.ResponseWriter, r *http.Request) {
 		// identifier instead of the real filename defeats that. It is the
 		// same string that goes into media_filename, so what is approved and
 		// what is delivered cannot drift apart.
-		shown := media.Filename
-		if shown == "" || shown == "." {
-			shown = filepath.Base(media.Path)
-		}
-		preview = fmt.Sprintf("%s, %s", kind, shown)
+		//
+		// Beside it goes where the bytes came from and how many there are: the
+		// type is guessed from that name, so a private file sent as
+		// "photo.jpg" would otherwise read as a photo.
+		preview = fmt.Sprintf("%s, %s", kind, media.describe())
 		if req.Caption != "" {
 			preview += " — " + truncate(req.Caption, 120)
 		}
@@ -485,9 +491,8 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 	mfields, _ := extractDownloadableFieldsFromProto(msg)
 	quoted := quoteFrom(msg)
 	if quoted.MessageID != "" {
-		_ = s.db.QueryRowContext(persistCtx,
-			`SELECT COALESCE(content_text, '') FROM messages WHERE id = ? AND is_deleted = 0`, quoted.MessageID,
-		).Scan(&quoted.Text)
+		quoted.Text = storedTextIn(persistCtx, s.db, quoted.MessageID,
+			appendNew(s.jidFamily(persistCtx, recipientJID), recipientJID))
 	}
 	scrubbed, flags := Scrub(persistText)
 	_, err = s.db.ExecContext(persistCtx, `

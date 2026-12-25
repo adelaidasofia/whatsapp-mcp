@@ -7,8 +7,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -104,5 +107,33 @@ func TestNewMessagesCleanTheChatsName(t *testing.T) {
 	got := newMessages(t, db, "")
 	if len(got.Messages) != 1 || got.Messages[0].ChatName != "Equipo de prueba" {
 		t.Errorf("the chat's name isn't cleaned: %+v", got.Messages)
+	}
+}
+
+// A message that could not be decrypted is news, and again once it is read.
+func TestNewMessagesShowOneThatCouldNotBeDecrypted(t *testing.T) {
+	b, db, _ := revokeBridge(t)
+	b.handleEvent(&events.UndecryptableMessage{IsUnavailable: true, Info: types.MessageInfo{
+		MessageSource: types.MessageSource{Chat: revokeClient, Sender: revokeClient},
+		ID:            "A",
+		Timestamp:     time.Unix(1_790_000_100, 0),
+	}})
+	first := newMessages(t, db, "")
+	if ids(first) != "A" || !strings.HasPrefix(first.Messages[0].ContentText, undecryptablePrefix) {
+		t.Fatalf("the unreadable message: %+v", first.Messages)
+	}
+	receive(b, revokeClient, revokeClient, false, "A", 1_790_000_100, &waE2E.Message{Conversation: proto.String("hola")})
+	again := newMessages(t, db, "after="+first.Cursor)
+	if ids(again) != "A" || again.Messages[0].ContentText != "hola" {
+		t.Errorf("once it could be read: %+v", again.Messages)
+	}
+}
+
+func TestMarkReadRefusesAnEmptyList(t *testing.T) {
+	rec := httptest.NewRecorder()
+	body := strings.NewReader(`{"chat_jid": "573001112233@s.whatsapp.net", "message_ids": []}`)
+	(&Server{}).handleMarkRead(rec, httptest.NewRequest(http.MethodPost, "/api/presence/mark_read", body))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("an empty list: %d %s", rec.Code, rec.Body.String())
 	}
 }

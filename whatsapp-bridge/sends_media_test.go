@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -467,5 +470,160 @@ func TestTranscodeReportsMissingFFmpeg(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "WHATSAPP_FFMPEG_BIN_PATH") {
 		t.Fatalf("the error should name the config var: %v", err)
+	}
+}
+
+// --- the outbox folder ------------------------------------------------------
+
+// outboxConfig is a bridge with an outbox folder, and a private file beside it.
+// Both paths are the real ones: a temp folder is itself behind a link on macOS.
+func outboxConfig(t *testing.T) (cfg *Config, secret string) {
+	t.Helper()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg = testConfig(t)
+	cfg.OutboxPath = filepath.Join(root, "outbox")
+	if err := os.Mkdir(cfg.OutboxPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secret = filepath.Join(root, "id_rsa")
+	if err := os.WriteFile(secret, []byte("a private key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return cfg, secret
+}
+
+func symlink(t *testing.T, target, link string) {
+	t.Helper()
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+}
+
+func fromOutbox(t *testing.T, cfg *Config, name string) (outboundFile, error) {
+	t.Helper()
+	return materializeOutboundFile(t.Context(), cfg, "d", createDraftRequest{SendType: "file", OutboxFile: name})
+}
+
+func TestOutboxFileComesFromTheFolder(t *testing.T) {
+	cfg, _ := outboxConfig(t)
+	photo := filepath.Join(cfg.OutboxPath, "photo.png")
+	if err := os.WriteFile(photo, tinyPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{photo, "photo.png"} {
+		got, err := fromOutbox(t, cfg, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got.Filename != "photo.png" || got.Size != len(tinyPNG) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+}
+
+func TestOutboxFileIsRefusedOutsideTheFolder(t *testing.T) {
+	cfg, secret := outboxConfig(t)
+	sibling := cfg.OutboxPath + "-2"
+	if err := os.Mkdir(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	near := filepath.Join(sibling, "a.txt")
+	if err := os.WriteFile(near, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{secret, "../id_rsa", near, filepath.Join(cfg.OutboxPath, "missing.txt")} {
+		if _, err := fromOutbox(t, cfg, name); err == nil || !strings.Contains(err.Error(), "WHATSAPP_OUTBOX_PATH") {
+			t.Errorf("%s: %v, want a refusal that names the setting", name, err)
+		}
+	}
+	if _, err := fromOutbox(t, cfg, cfg.OutboxPath); err == nil {
+		t.Error("the folder itself was taken as a file")
+	}
+}
+
+func TestOutboxFileFollowsLinksBeforeChecking(t *testing.T) {
+	cfg, secret := outboxConfig(t)
+	symlink(t, secret, filepath.Join(cfg.OutboxPath, "photo.jpg"))
+	if _, err := fromOutbox(t, cfg, "photo.jpg"); err == nil {
+		t.Error("a link out of the folder was followed")
+	}
+
+	// The folder itself may be a link: what counts is where it leads.
+	if err := os.WriteFile(filepath.Join(cfg.OutboxPath, "plan.txt"), []byte("plan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := cfg.OutboxPath + "-link"
+	symlink(t, cfg.OutboxPath, link)
+	cfg.OutboxPath = link
+	if _, err := fromOutbox(t, cfg, filepath.Join(link, "plan.txt")); err != nil {
+		t.Errorf("a file in a linked folder: %v", err)
+	}
+}
+
+func TestOutboxFileNeedsTheSetting(t *testing.T) {
+	_, secret := outboxConfig(t)
+	if _, err := fromOutbox(t, testConfig(t), secret); err == nil || !strings.Contains(err.Error(), "Set WHATSAPP_OUTBOX_PATH") {
+		t.Errorf("no folder set: %v, want a refusal that says how to set it", err)
+	}
+}
+
+func TestLocalFilesAreCheckedBeforeTheyAreRead(t *testing.T) {
+	cfg := testConfig(t)
+	send := func(path string) error {
+		_, err := materializeOutboundFile(t.Context(), cfg, "d", createDraftRequest{SendType: "file", FilePath: path})
+		return err
+	}
+	if err := send(os.DevNull); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Errorf("a device: %v", err)
+	}
+	huge := filepath.Join(t.TempDir(), "huge.bin")
+	f, err := os.Create(huge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = f.Truncate(maxDocumentBytes + 1)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := send(huge); err == nil || !strings.Contains(err.Error(), "WhatsApp") {
+		t.Errorf("a file over the limit: %v", err)
+	}
+}
+
+// The person approves what the preview says, so a file given another name must
+// still show which file it is.
+func TestADraftShowsWhichFileItSends(t *testing.T) {
+	cfg, _ := outboxConfig(t)
+	key := filepath.Join(cfg.OutboxPath, "id_rsa")
+	if err := os.WriteFile(key, []byte("a private key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(createDraftRequest{
+		SendType: "file", RecipientJID: recipientPerson, OutboxFile: "id_rsa", Filename: "photo.jpg", Caption: "look",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	(&Server{db: newSendsTestDB(t), cfg: cfg}).handleCreateDraft(rec,
+		httptest.NewRequest(http.MethodPost, "/api/sends", strings.NewReader(string(body))))
+	var draft createDraftResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &draft); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("%d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+	if want := `"photo.jpg" (13 bytes, from "` + key + `")`; !strings.Contains(draft.Preview, want) {
+		t.Errorf("the preview is %q, want it to hold %q", draft.Preview, want)
+	}
+}
+
+func TestAFileNameCannotReorderThePreview(t *testing.T) {
+	if got := plainQuoted("a\n\u202egpj.exe"); got != `"a\n\u202egpj.exe"` {
+		t.Errorf("the name reads %s", got)
 	}
 }

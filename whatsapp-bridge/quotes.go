@@ -12,8 +12,10 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"log"
+	"regexp"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -24,6 +26,27 @@ type quote struct {
 	MessageID string
 	SenderJID string
 	Text      string
+}
+
+// The sender's own app writes the quoted id and sender inside the encrypted
+// message, so WhatsApp's servers can't check them and either can hold any
+// sentence. They are kept only in the shape a real one has.
+var (
+	quotedIDShape     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+	quotedSenderShape = regexp.MustCompile(`^[0-9]{1,32}(\.[0-9]{1,5})?(:[0-9]{1,5})?@(s\.whatsapp\.net|c\.us|lid|hosted|hosted\.lid|bot|g\.us|broadcast|newsletter)$`)
+)
+
+// plainQuoteRef drops a quoted id or sender that is not in that shape. It runs
+// when a message is stored and again when it is listed, for rows stored before
+// the check existed.
+func plainQuoteRef(id, sender string) (string, string) {
+	if !quotedIDShape.MatchString(id) {
+		id = ""
+	}
+	if !quotedSenderShape.MatchString(sender) {
+		sender = ""
+	}
+	return id, sender
 }
 
 // quoteFrom reads what a message answers. Any message type can be a reply (a
@@ -55,7 +78,13 @@ func quoteFrom(raw *waE2E.Message) quote {
 	if info == nil {
 		return quote{}
 	}
-	return quote{MessageID: info.GetStanzaID(), SenderJID: info.GetParticipant(), Text: quotedText(info.GetQuotedMessage())}
+	id, sender := plainQuoteRef(info.GetStanzaID(), info.GetParticipant())
+	if id == "" {
+		// Without its id the copied text could never be cleared when the
+		// message it copies is deleted for everyone.
+		return quote{}
+	}
+	return quote{MessageID: id, SenderJID: sender, Text: quotedText(info.GetQuotedMessage())}
 }
 
 // quotedText is the quoted copy as text: what it says, or its type in brackets
@@ -83,6 +112,18 @@ func (q quote) withoutDeleted(db *sql.DB) quote {
 		q.Text = ""
 	}
 	return q
+}
+
+// storedTextIn is the text of a stored message, when it is in one of these
+// chats: a reply must not bring in the text of a message from another chat.
+func storedTextIn(ctx context.Context, db *sql.DB, messageID string, chats []string) string {
+	var text string
+	_ = db.QueryRowContext(ctx,
+		`SELECT COALESCE(content_text, '') FROM messages
+		  WHERE id = ? AND is_deleted = 0 AND chat_jid IN (`+inClausePlaceholders(len(chats))+`)`,
+		append([]any{messageID}, jidsToArgs(chats)...)...,
+	).Scan(&text)
+	return text
 }
 
 // forgetQuotedText clears the copies replies hold of a deleted message. chats

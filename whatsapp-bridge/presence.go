@@ -11,7 +11,7 @@ import (
 // Presence endpoints: low-consequence state changes that do not need a
 // draft+confirm pattern.
 //
-//  POST /api/presence/mark_read      body: {"chat_jid": "...", "message_ids": ["id1","id2"]}; without message_ids, the chat's last 24 hours
+//  POST /api/presence/mark_read      body: {"chat_jid": "...", "message_ids": ["id1","id2"]}; without message_ids, the chat's last 24 hours; an empty list is refused
 //  POST /api/presence/typing         body: {"chat_jid": "...", "state": "composing"|"recording"|"paused"}
 //  POST /api/presence/online         body: {"online": true|false}
 //
@@ -31,6 +31,15 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ChatJID == "" {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "chat_jid required"})
+		return
+	}
+	// Only leaving the list out means "the recent ones". An empty list names
+	// nothing, and must not tell a day's worth of people they were read.
+	if req.MessageIDs != nil && len(req.MessageIDs) == 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{
+			Error:   "message_ids is empty",
+			Details: "name the messages, or leave message_ids out to mark what others wrote in the last 24 hours",
+		})
 		return
 	}
 	if !s.bridge.IsConnected() {

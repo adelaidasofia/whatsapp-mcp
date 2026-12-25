@@ -682,6 +682,7 @@ func (s *Server) handleListMessages(w http.ResponseWriter, r *http.Request) {
 		}
 		// The quoted copy is words from outside as well.
 		m.QuotedText, _ = Scrub(m.QuotedText)
+		m.QuotedID, m.QuotedSender = plainQuoteRef(m.QuotedID, m.QuotedSender)
 		out.Messages = append(out.Messages, m)
 	}
 	out.Count = len(out.Messages)
