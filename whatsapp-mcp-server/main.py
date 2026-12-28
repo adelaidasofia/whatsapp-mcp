@@ -774,7 +774,8 @@ async def list_messages(
     before: str | None = None,
     include_crm_context: bool = True,
 ) -> dict[str, Any]:
-    """List messages in a chat. Most recent first by default.
+    """List messages in a chat. Most recent first by default. A reply carries
+    what it answers: quoted_message_id, quoted_sender_jid and quoted_text.
 
     Args:
         chat_jid: The JID of the chat (from list_chats or search_contacts).
@@ -807,6 +808,9 @@ async def list_messages(
             if msg.get("voice_note_transcript"):
                 msg["voice_note_transcript"], transcript_flags = scrub(msg["voice_note_transcript"])
                 flags = flags + transcript_flags
+            if msg.get("quoted_text"):
+                msg["quoted_text"], quoted_flags = scrub(msg["quoted_text"])
+                flags = flags + quoted_flags
             if flags:
                 msg["_scrub_flags"] = flags
 
@@ -1106,22 +1110,22 @@ async def send_reaction(recipient_jid: str, target_message_id: str, emoji: str) 
 
 
 @mcp.tool()
-async def mark_chat_read(chat_jid: str, message_ids: list[str]) -> dict[str, Any]:
+async def mark_chat_read(chat_jid: str, message_ids: list[str] | None = None) -> dict[str, Any]:
     """Mark one or more messages as read. Affects your WhatsApp unread count on
     this device AND across your linked devices. Low-consequence: no draft+confirm
     needed, this is a one-step call.
 
     Args:
         chat_jid: The chat to mark read.
-        message_ids: List of message IDs to mark. Typically the IDs of the
-                     most recent unread messages for this chat.
+        message_ids: List of message IDs to mark. Without it, what others
+                     wrote in the chat in the last 24 hours (up to 50 messages).
     """
     start = time.time()
-    body = {"chat_jid": chat_jid, "message_ids": message_ids}
+    body: dict[str, Any] = {"chat_jid": chat_jid, "message_ids": message_ids or []}
     try:
         await _require_in_scope(_chat_scope(), chat_jid)
         result = await _bridge_post("/api/presence/mark_read", body)
-        _audit("mark_chat_read", {"chat_jid": chat_jid, "count": len(message_ids)},
+        _audit("mark_chat_read", {"chat_jid": chat_jid, "count": result.get("marked")},
                "ok", int((time.time() - start) * 1000))
         return result
     except Exception as e:  # noqa: BLE001
@@ -1132,11 +1136,12 @@ async def mark_chat_read(chat_jid: str, message_ids: list[str]) -> dict[str, Any
 
 @mcp.tool()
 async def send_typing_indicator(chat_jid: str, state: str = "composing") -> dict[str, Any]:
-    """Show a "typing..." or "paused" indicator to the chat recipient.
+    """Show "typing..." or "recording audio..." to the chat recipient, or stop it.
 
     Args:
         chat_jid: The chat to signal.
-        state: "composing" (typing) or "paused" (stopped typing). Default: composing.
+        state: "composing" (typing), "recording" (recording a voice note) or
+               "paused" (stopped). Default: composing.
 
     Useful as a courtesy signal right before calling confirm_send so the recipient
     sees "typing..." instead of the message appearing silently. Low-consequence.

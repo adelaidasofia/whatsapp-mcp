@@ -44,6 +44,7 @@ Claude can:
 - Search messages with accent-insensitive, typo-tolerant matching
 - Transcribe voice notes locally via `whisper.cpp` (language detected per note). Off until you say yes; Claude offers it once, and `python3 whatsapp-mcp-server/enable_transcription.py` turns it on in one step
 - Resolve LID (Linked IDentifier) names instead of numeric placeholders
+- See which message a reply answers, with the text it quotes
 - Send text messages, reactions, and reply-quotes, with a mandatory `confirm_send` step between draft and delivery
 - Pull matching CRM context from your Obsidian vault when reading a chat
 - See only prompt-injection-scrubbed message text, never raw adversarial input

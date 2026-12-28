@@ -11,8 +11,8 @@ import (
 // Presence endpoints: low-consequence state changes that do not need a
 // draft+confirm pattern.
 //
-//  POST /api/presence/mark_read      body: {"chat_jid": "...", "message_ids": ["id1","id2"]}
-//  POST /api/presence/typing         body: {"chat_jid": "...", "state": "composing"|"paused"}
+//  POST /api/presence/mark_read      body: {"chat_jid": "...", "message_ids": ["id1","id2"]}; without message_ids, the chat's last 24 hours
+//  POST /api/presence/typing         body: {"chat_jid": "...", "state": "composing"|"recording"|"paused"}
 //  POST /api/presence/online         body: {"online": true|false}
 //
 // These fire a single whatsmeow call each. Still gated by IsConnected() so
@@ -29,8 +29,8 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid JSON", Details: err.Error()})
 		return
 	}
-	if req.ChatJID == "" || len(req.MessageIDs) == 0 {
-		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "chat_jid and non-empty message_ids required"})
+	if req.ChatJID == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "chat_jid required"})
 		return
 	}
 	if !s.bridge.IsConnected() {
@@ -43,23 +43,53 @@ func (s *Server) handleMarkRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ids := make([]types.MessageID, 0, len(req.MessageIDs))
-	for _, id := range req.MessageIDs {
-		ids = append(ids, types.MessageID(id))
+	ids := req.MessageIDs
+	if len(ids) == 0 {
+		family, err := resolveAliases(r.Context(), s.db, req.ChatJID)
+		if err != nil {
+			family = []string{req.ChatJID}
+		}
+		if ids, err = recentIncoming(r.Context(), s.db, family, time.Now().Add(-markReadWindowHours*time.Hour).Unix()); err != nil {
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "query failed", Details: err.Error()})
+			return
+		}
 	}
-	if err := s.bridge.client.MarkRead(r.Context(), ids, time.Now(), chatJID, types.EmptyJID); err != nil {
-		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "mark read failed", Details: err.Error()})
+	receipts, unknown, err := readReceipts(r.Context(), s.db, chatJID, ids)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "query failed", Details: err.Error()})
+		return
+	}
+	marked := 0
+	for _, rc := range receipts {
+		if len(rc.IDs) == 0 {
+			continue
+		}
+		if err := s.bridge.client.MarkRead(r.Context(), rc.IDs, time.Now(), chatJID, rc.Sender); err != nil {
+			writeJSON(w, http.StatusBadGateway, errorResponse{Error: "mark read failed", Details: err.Error()})
+			return
+		}
+		marked += len(rc.IDs)
+	}
+	if marked == 0 && len(unknown) > 0 {
+		writeJSON(w, http.StatusNotFound, errorResponse{
+			Error:   "messages not in the store",
+			Details: "a group's read receipt names each message's author, and none of these messages is stored",
+		})
 		return
 	}
 
 	_, _ = s.db.ExecContext(r.Context(), `UPDATE chats SET unread_count = 0 WHERE jid = ?`, req.ChatJID)
 
-	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "chat_jid": req.ChatJID, "marked": len(req.MessageIDs)})
+	out := map[string]any{"status": "ok", "chat_jid": req.ChatJID, "marked": marked}
+	if len(unknown) > 0 {
+		out["unknown_message_ids"] = unknown
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type typingRequest struct {
 	ChatJID string `json:"chat_jid"`
-	State   string `json:"state"` // "composing" | "paused"
+	State   string `json:"state"` // "composing" | "recording" | "paused"
 }
 
 func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
@@ -75,8 +105,9 @@ func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
 	if req.State == "" {
 		req.State = "composing"
 	}
-	if req.State != "composing" && req.State != "paused" {
-		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "state must be 'composing' or 'paused'"})
+	presence, media, ok := chatPresence(req.State)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "state must be 'composing', 'recording' or 'paused'"})
 		return
 	}
 	if !s.bridge.IsConnected() {
@@ -90,16 +121,25 @@ func (s *Server) handleTyping(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	presence := types.ChatPresenceComposing
-	if req.State == "paused" {
-		presence = types.ChatPresencePaused
-	}
-	if err := s.bridge.client.SendChatPresence(r.Context(), chatJID, presence, types.ChatPresenceMediaText); err != nil {
+	if err := s.bridge.client.SendChatPresence(r.Context(), chatJID, presence, media); err != nil {
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: "typing signal failed", Details: err.Error()})
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "chat_jid": req.ChatJID, "state": req.State})
+}
+
+// chatPresence is what WhatsApp calls a state: recording is composing audio.
+func chatPresence(state string) (types.ChatPresence, types.ChatPresenceMedia, bool) {
+	switch state {
+	case "composing":
+		return types.ChatPresenceComposing, types.ChatPresenceMediaText, true
+	case "recording":
+		return types.ChatPresenceComposing, types.ChatPresenceMediaAudio, true
+	case "paused":
+		return types.ChatPresencePaused, types.ChatPresenceMediaText, true
+	}
+	return "", "", false
 }
 
 type onlineRequest struct {
