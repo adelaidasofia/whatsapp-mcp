@@ -34,12 +34,15 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"go.mau.fi/whatsmeow"
@@ -81,14 +84,137 @@ type outboundFile struct {
 	Path     string
 	MIME     string
 	Filename string
+	Origin   string // where the bytes came from, for the draft's preview
+	Size     int
 }
 
-// fileSourceCount reports how many of the three input modes the caller used.
+// describe is the file as the person approving the draft reads it: the name
+// the recipient will see, the size, and where it came from.
+func (f outboundFile) describe() string {
+	name := f.Filename
+	if name == "" || name == "." {
+		name = filepath.Base(f.Path)
+	}
+	return fmt.Sprintf("%s (%s, %s)", plainQuoted(name), readableSize(f.Size), f.Origin)
+}
+
+// plainQuoted puts a name or a path in quotes, with line breaks and invisible
+// or direction-changing characters spelled out, so it can't pass for another
+// part of the preview. Backslashes stay single: they are Windows paths.
+func plainQuoted(s string) string {
+	return strings.ReplaceAll(strconv.Quote(s), `\\`, `\`)
+}
+
+func readableSize(n int) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d bytes", n)
+}
+
+// outboxFile opens a file inside the configured outbox folder. Links are
+// followed first, on the folder and on the file, so one that sits in the folder
+// and points out of it is refused like any other file outside. The file is then
+// opened through os.Root, which never leaves the folder, not even through a link
+// swapped in since or a Windows junction, which EvalSymlinks does not follow.
+func outboxFile(cfg *Config, name string) (*os.File, error) {
+	if cfg.OutboxPath == "" {
+		return nil, errors.New("no outbox folder is set, so files on this computer can't be sent. " +
+			"Set WHATSAPP_OUTBOX_PATH in the bridge's .env to the one folder files may be sent from, " +
+			"restart the bridge, and put the file there")
+	}
+	folder, err := filepath.EvalSymlinks(cfg.OutboxPath)
+	if err != nil {
+		return nil, fmt.Errorf("the outbox folder (WHATSAPP_OUTBOX_PATH) can't be opened: %w", err)
+	}
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(folder, name)
+	}
+	// One answer for "outside" and "missing": it says nothing about what
+	// exists elsewhere on the computer.
+	refused := fmt.Errorf("%s is not a file in the outbox folder %s (WHATSAPP_OUTBOX_PATH). "+
+		"Only files in that folder can be sent; ask the person to put it there", plainQuoted(name), plainQuoted(folder))
+	file, err := filepath.EvalSymlinks(name)
+	if err != nil {
+		return nil, refused
+	}
+	rel, err := filepath.Rel(folder, file)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil, refused
+	}
+	root, err := os.OpenRoot(folder)
+	if err != nil {
+		return nil, fmt.Errorf("the outbox folder (WHATSAPP_OUTBOX_PATH) can't be opened: %w", err)
+	}
+	defer root.Close()
+	f, err := openRegular(rel, root.Stat, root.Open)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%v)", refused, err)
+	}
+	return f, nil
+}
+
+// openRegular opens a file after checking that it is one: opening a pipe would
+// wait for someone to write to it.
+func openRegular(name string, stat func(string) (os.FileInfo, error), open func(string) (*os.File, error)) (*os.File, error) {
+	info, err := stat(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRegular(name, info); err != nil {
+		return nil, err
+	}
+	return open(name)
+}
+
+func checkRegular(name string, info os.FileInfo) error {
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory", name)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file", name)
+	}
+	return nil
+}
+
+// readLocalFile reads a file to send. Its type and size are those of the open
+// file, checked before any of it is read: a device has no end.
+func readLocalFile(f *os.File, sendType string) ([]byte, error) {
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkRegular(f.Name(), info); err != nil {
+		return nil, err
+	}
+	if err := checkSizeLimit(sendType, "", int(info.Size())); err != nil {
+		return nil, err
+	}
+	// One byte past the limit is enough for checkSizeLimit to refuse a file
+	// that grew since.
+	return io.ReadAll(io.LimitReader(f, fetchCeiling(sendType)+1))
+}
+
+// fullPath is where a path really leads, for the preview.
+func fullPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	return path
+}
+
+// fileSourceCount reports how many of the input modes the caller used.
 // Exactly one is valid; the count is what lets "none" and "more than one" give
 // different messages.
 func fileSourceCount(req createDraftRequest) int {
 	n := 0
-	for _, src := range []string{req.FilePath, req.FileBase64, req.FileURL} {
+	for _, src := range []string{req.FilePath, req.FileBase64, req.FileURL, req.OutboxFile} {
 		if src != "" {
 			n++
 		}
@@ -110,8 +236,9 @@ func fetchCeiling(sendType string) int64 {
 // materializeOutboundFile writes the draft's bytes to disk and reports what to
 // store on the draft row.
 //
-// Three input modes, each covering a client the others cannot. A local stdio
-// client can name a path on this machine. A remote client (claude.ai) has no
+// outbox_file is file_path limited to one folder, for the MCP tools (see
+// createDraftRequest). The other three modes each cover a client the others
+// cannot. A local stdio client can name a path on this machine. A remote client (claude.ai) has no
 // filesystem here, so small generated content arrives inline as base64 — but
 // base64 crosses the model's context, which caps out around a hundred
 // kilobytes. file_url is how anything larger gets here: the bridge fetches it
@@ -119,26 +246,34 @@ func fetchCeiling(sendType string) int64 {
 // optional.
 func materializeOutboundFile(ctx context.Context, cfg *Config, draftID string, req createDraftRequest) (outboundFile, error) {
 	var data []byte
-	var nameHint string
+	var nameHint, origin string
 
 	switch {
 	case fileSourceCount(req) > 1:
-		return outboundFile{}, fmt.Errorf("pass exactly one of file_path, file_base64 or file_url")
+		return outboundFile{}, fmt.Errorf("pass exactly one of file_path, file_base64, file_url or outbox_file")
 
-	case req.FilePath != "":
-		clean := filepath.Clean(req.FilePath)
-		info, err := os.Stat(clean)
+	case req.FilePath != "" || req.OutboxFile != "":
+		var f *os.File
+		var err error
+		if req.OutboxFile != "" {
+			f, err = outboxFile(cfg, req.OutboxFile)
+		} else {
+			f, err = openRegular(filepath.Clean(req.FilePath), os.Stat, os.Open)
+		}
 		if err != nil {
-			return outboundFile{}, fmt.Errorf("file_path %q: %w", req.FilePath, err)
+			return outboundFile{}, fmt.Errorf("file_path: %w", err)
 		}
-		if info.IsDir() {
-			return outboundFile{}, fmt.Errorf("file_path %q is a directory", req.FilePath)
-		}
-		data, err = os.ReadFile(clean)
+		defer f.Close()
+		data, err = readLocalFile(f, req.SendType)
 		if err != nil {
-			return outboundFile{}, fmt.Errorf("reading file_path %q: %w", req.FilePath, err)
+			return outboundFile{}, fmt.Errorf("file_path: %w", err)
 		}
-		nameHint = filepath.Base(clean)
+		path := f.Name() // for an outbox file, already the full path it was opened by
+		nameHint = filepath.Base(path)
+		if req.OutboxFile == "" {
+			path = fullPath(path)
+		}
+		origin = "from " + plainQuoted(path)
 
 	case req.FileBase64 != "":
 		var err error
@@ -147,6 +282,7 @@ func materializeOutboundFile(ctx context.Context, cfg *Config, draftID string, r
 			return outboundFile{}, fmt.Errorf("file_base64 is not valid base64: %w", err)
 		}
 		nameHint = req.Filename
+		origin = "content given with the request"
 
 	case req.FileURL != "":
 		var err error
@@ -155,10 +291,11 @@ func materializeOutboundFile(ctx context.Context, cfg *Config, draftID string, r
 		if err != nil {
 			return outboundFile{}, err
 		}
+		origin = "downloaded from file_url"
 
 	default:
 		return outboundFile{}, fmt.Errorf(
-			"file_path, file_base64 or file_url required for send_type=%q", req.SendType)
+			"file_path, file_base64, file_url or outbox_file required for send_type=%q", req.SendType)
 	}
 
 	if len(data) == 0 {
@@ -188,7 +325,7 @@ func materializeOutboundFile(ctx context.Context, cfg *Config, draftID string, r
 	if err := os.WriteFile(out, data, 0o600); err != nil {
 		return outboundFile{}, fmt.Errorf("writing outbound file: %w", err)
 	}
-	return outboundFile{Path: out, MIME: mimeType, Filename: nameHint}, nil
+	return outboundFile{Path: out, MIME: mimeType, Filename: nameHint, Origin: origin, Size: len(data)}, nil
 }
 
 // resolveMIME picks the most trustworthy answer available: an explicit
