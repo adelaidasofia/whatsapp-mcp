@@ -13,7 +13,6 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"google.golang.org/protobuf/proto"
@@ -349,17 +348,14 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	case "reaction":
-		var targetFromMe int
-		_ = s.db.QueryRowContext(r.Context(),
-			`SELECT is_from_me FROM messages WHERE id = ?`, quotedID,
-		).Scan(&targetFromMe)
+		key, keyErr := reactionKey(r.Context(), s.db, recipient, quotedID)
+		if keyErr != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "cannot react to this message", Details: keyErr.Error()})
+			return
+		}
 		msg = &waE2E.Message{
 			ReactionMessage: &waE2E.ReactionMessage{
-				Key: &waCommon.MessageKey{
-					RemoteJID: proto.String(recipientJID),
-					FromMe:    proto.Bool(targetFromMe == 1),
-					ID:        proto.String(quotedID),
-				},
+				Key:               key,
 				Text:              proto.String(reactionEmoji),
 				SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
 			},
@@ -487,17 +483,25 @@ func (s *Server) handleConfirmSend(w http.ResponseWriter, r *http.Request) {
 	}
 	persistText, persistType := extractContentFromProto(msg)
 	mfields, _ := extractDownloadableFieldsFromProto(msg)
+	quoted := quoteFrom(msg)
+	if quoted.MessageID != "" {
+		_ = s.db.QueryRowContext(persistCtx,
+			`SELECT COALESCE(content_text, '') FROM messages WHERE id = ? AND is_deleted = 0`, quoted.MessageID,
+		).Scan(&quoted.Text)
+	}
 	scrubbed, flags := Scrub(persistText)
 	_, err = s.db.ExecContext(persistCtx, `
 		INSERT INTO messages (id, chat_jid, sender_jid, sender_display, timestamp, type, content_text, content_normalized, is_from_me, scrubbed_text, scrub_flags_json,
-			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			media_key, media_direct_path, media_url, media_enc_sha256, media_sha256, media_file_length, media_key_timestamp, media_mime,
+			quoted_message_id, quoted_sender_jid, quoted_text)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO NOTHING
 	`, whatsappID, recipientJID, senderJID, nullString(s.bridge.client.Store.PushName), sentAt, persistType,
 		persistText, Normalize(persistText), scrubbed, ScrubFlagsJSON(flags),
 		mfields.MediaKey, mfields.MediaDirectPath, mfields.MediaURL,
 		mfields.MediaEncSHA, mfields.MediaSHA, mfields.MediaFileLength,
-		mfields.MediaKeyTimestamp, mfields.MediaMime)
+		mfields.MediaKeyTimestamp, mfields.MediaMime,
+		nullString(quoted.MessageID), nullString(quoted.SenderJID), nullString(quoted.Text))
 	if err != nil {
 		log.Printf("sent-message persist failed: %v", err)
 	}
